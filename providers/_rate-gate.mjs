@@ -152,5 +152,5 @@ export function createRateGate(options) {
     return gated;
   }
 
-  return { take, on429, onSuccess, wrap, state };
+  return { take, on429, onSuccess, wrap, state, rpm, currentRpm: () => 60_000 / state.intervalMs };
 }

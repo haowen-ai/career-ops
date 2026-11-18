@@ -287,7 +287,7 @@
  *                              versions selectively also returns the ranked ones, after
  *                              each posting's default version; scan.mjs then keeps the
  *                              best-ranked version where it keeps one per posting.
- * @property {(title: string) => boolean} [titleWanted] Present only in scan.mjs runs whose
+ * @property {(title: string, job?: object) => boolean} [titleWanted] Present only in scan.mjs runs whose
  *                              entry filters on title: this scan's own title decision
  *                              (title_filter, overrides included). A provider that pays an
  *                              extra request per posting (workday's multi-location detail

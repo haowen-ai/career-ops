@@ -43,6 +43,33 @@ export const WORKDAY_TRUNCATED_REASON = {
 // and a fifth of its 12-lane peak (~600/min). See providers/_rate-gate.mjs for the 429 cooldown and breaker.
 const DEFAULT_WORKDAY_RPM = 120;
 const SHARED_GATE_KEY = Symbol.for('career-ops.workday.rate-gate');
+const DETAIL_STATS_KEY = Symbol.for('career-ops.workday.detail-stats');
+
+/** Detail-request counters of this process, shared like the gate so a second module copy adds to the same ones. */
+function detailStats() {
+  const store = /** @type {any} */ (globalThis);
+  store[DETAIL_STATS_KEY] ??= { detailRequests: 0, detailSkippedKnown: 0, detailSkippedNotWanted: 0 };
+  return store[DETAIL_STATS_KEY];
+}
+
+/**
+ * What this process has spent on Workday, for a caller's run receipt. `requests` counts every request that went
+ * through the shared gate (pages, queries, detail GETs and each retry); `rateLimited` the 429 answers among them.
+ * `gate` is 'on', 'off' (CAREER_OPS_WORKDAY_RPM=off, nothing is counted) or 'unused' (no Workday list was read).
+ */
+export function workdayRequestStats() {
+  const store = /** @type {any} */ (globalThis);
+  const gate = store[SHARED_GATE_KEY] ?? null;
+  return {
+    gate: gate ? 'on' : SHARED_GATE_KEY in store ? 'off' : 'unused',
+    rpm: gate?.rpm ?? null,
+    finalRpm: gate ? gate.currentRpm() : null,
+    requests: gate?.state.dispatched ?? null,
+    rateLimited: gate?.state.rateLimited ?? null,
+    breakerOpen: gate?.state.breakerOpen ?? false,
+    ...detailStats(),
+  };
+}
 
 /**
  * The rate gate a workday.fetch() call goes through: `ctx.workdayGate` when the caller sets that key (null =
@@ -1012,6 +1039,8 @@ export default {
 
   dedupKey: workdayDedupKey,
 
+  requestStats: workdayRequestStats,
+
   /**
    * Fetch all job postings for a Workday-backed entry, paginating through
    * the tenant's CXS API.
@@ -1528,7 +1557,8 @@ export default {
         };
         // A caller that will drop postings on their title (scan.mjs passes its
         // title_filter as ctx.titleWanted) gets no detail GET spent on them: on a
-        // large tenant most placeholders belong to titles the scan discards.
+        // large tenant most placeholders belong to titles the scan discards. The
+        // whole row is passed too, for a caller whose decision reads more than the title.
         const titleWanted = typeof ctx.titleWanted === 'function' ? ctx.titleWanted : null;
         // An incremental caller (career-journal) passes ctx.isKnownListing: a
         // listing it already processed gets no detail GET. It is still returned,
@@ -1537,8 +1567,11 @@ export default {
         const allPlaceholders = jobs.filter((j) => isMultiLocationPlaceholder(j.location));
         const unknownPlaceholders = isKnown ? allPlaceholders.filter((j) => !isKnown(j)) : allPlaceholders;
         const skippedKnown = allPlaceholders.length - unknownPlaceholders.length;
-        const placeholders = titleWanted ? unknownPlaceholders.filter((j) => titleWanted(j.title)) : unknownPlaceholders;
+        const placeholders = titleWanted ? unknownPlaceholders.filter((j) => titleWanted(j.title, j)) : unknownPlaceholders;
         const skippedByTitle = unknownPlaceholders.length - placeholders.length;
+        const stats = detailStats();
+        stats.detailSkippedKnown += skippedKnown;
+        stats.detailSkippedNotWanted += skippedByTitle;
         // The detail document lives at the same externalPath under the CXS host.
         // `job.url` is `jobBase + externalPath` (parseWorkdayResponse), so the
         // path is recovered by removing the prefix rather than by re-parsing a
@@ -1568,7 +1601,7 @@ export default {
         // rather than a spread so anything the caller's ctx carries — including
         // accessors and prototype methods — stays reachable.
         const meteredCtx = Object.create(ctx);
-        meteredCtx.fetchJson = (url, opts) => { requests++; return ctx.fetchJson(url, opts); };
+        meteredCtx.fetchJson = (url, opts) => { requests++; stats.detailRequests++; return ctx.fetchJson(url, opts); };
         for (const job of pending) {
           if (requests >= MAX_DETAIL_REQUESTS) break;
           const externalPath = job.url.slice(ep.jobBase.length);
