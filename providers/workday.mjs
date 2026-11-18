@@ -1516,8 +1516,10 @@ export default {
       if (stopReason === STOP_REASON.NO_DATE_SKIP) jobs.workdayNoDateSkip = true;
       // The site's own count for a whole board read to its end, so a caller can
       // tell a board that really shrank from a read that lost rows. A clamped
-      // total understates the board, and any other stop did not reach the end.
-      if (total !== null && stopReason === STOP_REASON.COMPLETE && !root.clamped && !splitIncomplete && !budgetExhausted) {
+      // total understates the board, any other stop did not reach the end, and
+      // a repeated posting means pages overlapped, so some others were never seen.
+      if (total !== null && stopReason === STOP_REASON.COMPLETE && !root.clamped && !splitIncomplete && !budgetExhausted
+        && new Set(jobs.map((job) => job.url)).size === jobs.length) {
         jobs.boardTotal = total;
       }
       // 'fetch-error' means retries were exhausted mid-pagination while 19

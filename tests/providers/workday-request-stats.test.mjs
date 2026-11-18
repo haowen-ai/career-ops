@@ -114,3 +114,10 @@ test('a whole board read to its end reports the site total; a read cut short doe
   assert.equal(cut.boardTotal, undefined);
   assert.ok(cut.length < 45);
 });
+
+test('pages that repeat the same postings earn no site total even when the row count matches it', async () => {
+  const page = Array.from({ length: 20 }, (_, i) => posting(`Role ${i}`, i));
+  const jobs = await workday.fetch(ENTRY, { workdayGate: null, sleep: async () => {}, fetchJson: async (url, opts) => (opts?.method === 'POST' ? { total: 40, jobPostings: page } : DETAIL) });
+  assert.equal(jobs.length, 40);
+  assert.equal(jobs.boardTotal, undefined);
+});
