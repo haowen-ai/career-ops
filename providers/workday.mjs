@@ -1514,6 +1514,12 @@ export default {
       // times, so tag the array instead; scan-ats-full.mjs aggregates it into
       // one summary line.
       if (stopReason === STOP_REASON.NO_DATE_SKIP) jobs.workdayNoDateSkip = true;
+      // The site's own count for a whole board read to its end, so a caller can
+      // tell a board that really shrank from a read that lost rows. A clamped
+      // total understates the board, and any other stop did not reach the end.
+      if (total !== null && stopReason === STOP_REASON.COMPLETE && !root.clamped && !splitIncomplete && !budgetExhausted) {
+        jobs.boardTotal = total;
+      }
       // 'fetch-error' means retries were exhausted mid-pagination while 19
       // other tenants were hammering the same uplink. scan-ats-full.mjs
       // collects tenants tagged 'transient' and retries them sequentially after

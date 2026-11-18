@@ -99,3 +99,18 @@ test('each process reads its pace at start: unset stays 120, a configured value 
   assert.equal(off.rpm, null);
   assert.equal(off.stats.gate, 'off');
 });
+
+test('a whole board read to its end reports the site total; a read cut short does not', async () => {
+  const whole = fakeCtx();
+  assert.equal((await workday.fetch(ENTRY, whole.ctx)).boardTotal, 2);
+
+  let pages = 0;
+  const cut = await workday.fetch(ENTRY, { workdayGate: null, sleep: async () => {}, fetchJson: async (url, opts) => {
+    if (opts?.method !== 'POST') return DETAIL;
+    pages += 1;
+    if (pages > 1) throw Object.assign(new Error('boom'), { status: 404 });
+    return { total: 45, jobPostings: Array.from({ length: 20 }, (_, i) => posting(`Role ${i}`, i)) };
+  } });
+  assert.equal(cut.boardTotal, undefined);
+  assert.ok(cut.length < 45);
+});
