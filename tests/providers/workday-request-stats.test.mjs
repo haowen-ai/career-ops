@@ -55,6 +55,15 @@ test('a known listing is counted as skipped and costs no detail GET', async () =
   assert.equal(after.detailSkippedKnown - before.detailSkippedKnown, 1);
 });
 
+test('a known listing never reaches titleWanted: the prefilter decides new rows only', async () => {
+  const asked = [];
+  const { calls, ctx } = fakeCtx({ isKnownListing: (job) => job.title === 'Data Intern', titleWanted: (title) => { asked.push(title); return false; } });
+  const jobs = await workday.fetch(ENTRY, ctx);
+  assert.deepEqual(asked, ['Plant Manager']);
+  assert.equal(calls.detail.length, 0);
+  assert.equal(jobs.length, 2);
+});
+
 test('the provider exposes the same numbers to a caller that only holds the provider object', () => {
   assert.deepEqual(workday.requestStats(), workdayRequestStats());
 });
