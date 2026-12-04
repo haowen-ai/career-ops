@@ -52,7 +52,8 @@ const DETAIL_STATS_KEY = Symbol.for('career-ops.workday.detail-stats');
 /** Detail-request counters of this process, shared like the gate so a second module copy adds to the same ones. */
 function detailStats() {
   const store = /** @type {any} */ (globalThis);
-  store[DETAIL_STATS_KEY] ??= { detailRequests: 0, detailSkippedKnown: 0, detailSkippedNotWanted: 0, usFacetBoards: 0, usFacetAbsent: 0 };
+  store[DETAIL_STATS_KEY] ??= { detailRequests: 0, detailSkippedKnown: 0, detailSkippedNotWanted: 0, usFacetBoards: 0, usFacetAbsent: 0,
+    unlocatedBoards: 0, unlocatedFound: 0 };
   return store[DETAIL_STATS_KEY];
 }
 
@@ -258,6 +259,21 @@ export function chooseUsCountryFacet(facets) {
   };
   walk(facets);
   return best;
+}
+/** Every value id of the facet named `facetParameter` (top level or nested), for the "has any country" probe. */
+export function facetValueIds(facets, facetParameter) {
+  const ids = [];
+  const walk = (list) => {
+    for (const f of Array.isArray(list) ? list : []) {
+      if (!f || typeof f !== 'object' || !Array.isArray(f.values)) continue;
+      for (const v of f.values) {
+        if (Array.isArray(v?.values) && typeof v.facetParameter === 'string') { walk([v]); continue; }
+        if (f.facetParameter === facetParameter && typeof v?.id === 'string' && v.id) ids.push(v.id);
+      }
+    }
+  };
+  walk(facets);
+  return ids;
 }
 const US_COUNTRY_RE = /^(?:united states(?: of america)?|usa|us)$/i;
 const COUNTRY_FACET_RE = /\bcountr(?:y|ies)\b/;
@@ -1138,6 +1154,7 @@ export function postedAtFromDetail(detail) {
   return Number.isFinite(ms) ? ms : undefined;
 }
 
+const UNLOCATED = Symbol('workday.unlocated');
 export function parseWorkdayResponse(json, entry, now = Date.now()) {
   const ep = resolveEndpoint(entry);
   const jobBase = ep?.jobBase || '';
@@ -1167,6 +1184,8 @@ export function parseWorkdayResponse(json, entry, now = Date.now()) {
       location: withFullyRemote(j.locationsText || locationFromPath(j.externalPath), j.remoteType),
       postedAt: parsePostedOn(j.postedOn, now),
     });
+    // A row listing no location carries no country either, so a country filter never returns it.
+    if (!String(j.locationsText ?? '').trim()) Object.defineProperty(jobs[jobs.length - 1], UNLOCATED, { value: true });
   }
   return jobs;
 }
@@ -1531,17 +1550,75 @@ export default {
       // read of the US slice starts again from its own page 0.
       const us = usFacetEnabled(entry) ? chooseUsCountryFacet(firstPage?.facets) : null;
       const baseFacets = us ? { [us.facetParameter]: [us.id] } : {};
+      const wholeBoardTotal = boardTotal;
       if (us) boardTotal = us.count;
-      const usFacet = us ? { name: us.facetParameter, value: us.descriptor, count: us.count } : null;
+      const usFacet = us ? { name: us.facetParameter, value: us.descriptor, count: us.count, unlocatedOnBoard: 0, unlocatedFound: 0 } : null;
       const stats = detailStats();
+      // Postings that list no location carry no country, so the US filter never returns them. One probe counts
+      // the postings carrying ANY country (every value of the facet, ORed); the difference to the whole board is
+      // how many list none. A probe that fails or reports no usable total counts as "some": never a silent loss.
+      let unlocatedOnBoard = 0;
+      let probeFailed = false;
       if (us) {
         stats.usFacetBoards++;
-        console.error(`ℹ️  workday: ${entry.name} US filter ${us.facetParameter}=${JSON.stringify(us.descriptor)} (${us.count ?? '?'} of ${firstPage?.total ?? '?'} jobs)`);
+        const allIds = facetValueIds(firstPage?.facets, us.facetParameter);
+        await sleep(INTER_PAGE_DELAY_MS, ctx);
+        let probe = null;
+        try {
+          probe = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, { [us.facetParameter]: allIds }) }, RETRY_POLICY);
+        } catch (err) {
+          probeFailed = true;
+          console.error(`⚠️  workday: ${entry.name} country probe failed (${err.message}); reading unlocated postings anyway`);
+        }
+        let located = typeof probe?.total === 'number' ? probe.total : null;
+        const probeFacetTotal = trueTotalFromFacets(Array.isArray(probe?.facets) ? probe.facets : [], { exclude: [us.facetParameter] });
+        if (located !== null && probeFacetTotal !== null && probeFacetTotal > located) located = probeFacetTotal;
+        unlocatedOnBoard = Number.isInteger(wholeBoardTotal) && located !== null ? Math.max(0, wholeBoardTotal - located) : 1;
+        usFacet.unlocatedOnBoard = unlocatedOnBoard;
+        if (unlocatedOnBoard > 0) stats.unlocatedBoards++;
+        console.error(`ℹ️  workday: ${entry.name} US filter ${us.facetParameter}=${JSON.stringify(us.descriptor)} (${us.count ?? '?'} of ${firstPage?.total ?? '?'} jobs, ${unlocatedOnBoard} without a location)`);
       } else stats.usFacetAbsent++;
+      /**
+       * The same student queries without the country filter, keeping only rows that list no location, added to
+       * `jobs` (deduped). Only on a US board that has such postings. A failed pass marks the read cut short.
+       */
+      const addUnlocated = async (jobs, items) => {
+        if (!us) return jobs;
+        let failed = probeFailed;
+        if (unlocatedOnBoard > 0) {
+          const res = await runQueries(items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined })));
+          const seen = new Set(jobs.map((job) => workdayDedupKey(job) ?? job.url));
+          for (const job of res.out) {
+            if (!job[UNLOCATED]) continue;
+            const key = workdayDedupKey(job) ?? job.url;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            jobs.push(job);
+            usFacet.unlocatedFound++;
+            stats.unlocatedFound++;
+          }
+          if (res.fetchFailed || res.truncated) failed = true;
+          // The list total describes the US slice only; with rows from outside it, it no longer matches the count.
+          if (usFacet.unlocatedFound > 0) delete jobs.boardTotal;
+        }
+        if (failed) {
+          jobs.workdayTruncated = jobs.workdayTruncated ?? WORKDAY_TRUNCATED_REASON.TRANSIENT;
+          jobs.truncated = jobs.truncated ?? { reason: 'incomplete', fetched: jobs.length };
+          delete jobs.collection;
+          delete jobs.boardTotal;
+        }
+        jobs.usFacet = usFacet;
+        if (jobs.keywordSearch) jobs.keywordSearch = { ...jobs.keywordSearch, usFacet };
+        return jobs;
+      };
+      const withoutCountry = (applied) => {
+        const out = { ...applied };
+        if (us) delete out[us.facetParameter];
+        return out;
+      };
       const wholeRead = async () => {
         const full = await finishFull(await crawl('', us ? undefined : firstPage, baseFacets));
-        if (usFacet) full.usFacet = usFacet;
-        return full;
+        return addUnlocated(full, studentItems(baseFacets));
       };
       // The site's own job-type tag first; keyword search only when no facet
       // value looks like a student tag, or the tag holds nothing.
@@ -1558,6 +1635,12 @@ export default {
       // more requests than the filtered read would: the whole board holds every
       // posting the facet or the terms would find (Workday throttles per IP).
       const filteredQueries = facet ? 1 : keywords.length;
+      /** The board's student queries under `applied`: the facet query when there is one, else one per term. */
+      function studentItems(applied) {
+        return facet
+          ? [{ key: facet.facetParameter, searchText: '', applied: { ...applied, [facet.facetParameter]: facet.values.map((v) => v.id) } }]
+          : keywords.map((term) => ({ key: term, searchText: term, applied }));
+      }
       const cheaperFull = boardFitsCap && entry.keyword_full_read_when_cheaper !== false
         && fullReadIsCheaper(boardTotal, filteredQueries, { pageInHand: !us });
       if (!cheaperFull && (minTotal === null || boardTotal === null || boardTotal > minTotal)) {
@@ -1569,7 +1652,7 @@ export default {
           const res = await runQueries([{ key: facet.facetParameter, searchText: '', applied }]);
           if (res.out.length > 0) {
             const descriptors = facet.values.map((v) => v.descriptor);
-            return mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } }, usFacet);
+            return addUnlocated(await mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } }), studentItems(baseFacets));
           }
           console.error(`⚠️  workday: ${entry.name} facet ${facet.facetParameter} returned nothing — falling back to keyword search`);
         }
@@ -1605,7 +1688,8 @@ export default {
           }
         }
         const res = await runQueries(keywords.map((term) => ({ key: term, searchText: term, applied: baseFacets, prefetched: prefetched.get(term) })));
-        return mark(res, { mode: 'keywords', terms: keywords.length, boardTotal, perTerm: res.perKey }, usFacet);
+        return addUnlocated(await mark(res, { mode: 'keywords', terms: keywords.length, boardTotal, perTerm: res.perKey }),
+          keywords.map((term) => ({ key: term, searchText: term, applied: baseFacets })));
       }
       return wholeRead();
     }
@@ -1656,10 +1740,9 @@ export default {
       return { out, perKey, truncated, fetchFailed, structural, knownStopped };
     }
 
-    async function mark({ out, truncated, fetchFailed, structural, knownStopped }, keywordSearch, usFacet = null) {
+    async function mark({ out, truncated, fetchFailed, structural, knownStopped }, keywordSearch) {
       await enrichPlaceholders(out);
-      out.keywordSearch = usFacet ? { ...keywordSearch, usFacet } : keywordSearch;
-      if (usFacet) out.usFacet = usFacet;
+      out.keywordSearch = keywordSearch;
       if (truncated) out.truncated = { reason: 'incomplete', fetched: out.length };
       if (fetchFailed) {
         out.workdayTruncated = structural ? WORKDAY_TRUNCATED_REASON.STRUCTURAL : WORKDAY_TRUNCATED_REASON.TRANSIENT;

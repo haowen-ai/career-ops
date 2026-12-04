@@ -20,6 +20,8 @@ const PAGE = 20;
 const SF_PARAM = 'CF_-_REC_-_LRV_-_Job_Posting_Anchor_-_Country_from_Job_Posting_Location_Extended';
 const US_ID = 'bc33aa3152ec42d4995f4791a106ed09';
 const US = `${SF_PARAM}=${US_ID}`;
+// The probe that counts postings carrying any country (every value of the country facet, ORed).
+const SF_ALL = `|${SF_PARAM}=ca1,${US_ID},in1`;
 
 // Salesforce-shaped facets (live 2026-12-04): a custom country facet plus a job-type facet.
 const SF_FACETS = [
@@ -47,7 +49,12 @@ const BH_FACETS = [
   ] },
 ];
 
-const postings = (tag, offset, n = 20) => Array.from({ length: n }, (_, i) => ({
+// `noLoc(i)` marks rows that list no location at all (no locationsText, no place in the path).
+const postings = (tag, offset, n = 20, noLoc = () => false) => Array.from({ length: n }, (_, i) => (noLoc(offset + i) ? {
+  title: `${tag} job ${offset + i}`,
+  externalPath: `/job/${tag}-${offset + i}_R${tag.toUpperCase()}${String(offset + i).padStart(4, '0')}`,
+  postedOn: 'Posted Today',
+} : {
   title: `${tag} job ${offset + i}`,
   externalPath: `/job/city/${tag}-${offset + i}_R${tag.toUpperCase()}${String(offset + i).padStart(4, '0')}`,
   locationsText: 'San Francisco, CA',
@@ -71,7 +78,7 @@ function makeCtx(boards) {
       const b = boards[key];
       if (!b) throw new Error(`unexpected query ${key}`);
       const remain = Math.max(0, Math.min(PAGE, b.n - body.offset));
-      const res = { facets: b.facets || [], jobPostings: postings(b.tag ?? (body.searchText || 'all'), body.offset, remain) };
+      const res = { facets: b.facets || [], jobPostings: postings(b.tag ?? (body.searchText || 'all'), body.offset, remain, b.noLoc) };
       if (b.total !== undefined) res.total = b.total;
       return res;
     },
@@ -141,31 +148,33 @@ test('fullReadIsCheaper: without the page in hand the whole read costs every pag
 test('student facet query also carries the US filter; US count drives the board size', async () => {
   const { ctx, calls } = makeCtx({
     '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1546, n: 0 },
     [`|${US}&workerSubType=int1`]: { total: 30, n: 30, tag: 'usint' },
   });
   const before = workdayRequestStats().usFacetBoards;
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
-  assert.deepEqual(calls.map(keyOf), [['', 0], [`|${US}&workerSubType=int1`, 0], [`|${US}&workerSubType=int1`, 20]]);
+  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`|${US}&workerSubType=int1`, 20]]);
   assert.equal(jobs.length, 30);
   assert.equal(jobs.keywordSearch.mode, 'facet');
   assert.equal(jobs.keywordSearch.boardTotal, 576);
-  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576 });
+  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576, unlocatedOnBoard: 0, unlocatedFound: 0 });
   assert.equal(workdayRequestStats().usFacetBoards - before, 1);
 });
 
 test('keyword term queries carry the US filter', async () => {
   const { ctx, calls } = makeCtx({
     '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1546, n: 0 },
     [`intern|${US}`]: { total: 25, n: 25, tag: 'intern' },
     [`student|${US}`]: { total: 3, n: 3, tag: 'student' },
   });
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
   // Both terms' first pages are read up front (the board is small enough to weigh a whole read), then paged.
-  assert.deepEqual(calls.map(keyOf), [['', 0], [`intern|${US}`, 0], [`student|${US}`, 0], [`intern|${US}`, 20]]);
+  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`intern|${US}`, 0], [`student|${US}`, 0], [`intern|${US}`, 20]]);
   assert.equal(jobs.length, 28);
   assert.equal(jobs.keywordSearch.mode, 'keywords');
   assert.equal(jobs.keywordSearch.boardTotal, 576);
-  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576 });
+  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576, unlocatedOnBoard: 0, unlocatedFound: 0 });
 });
 
 test('small US slice → whole US board read (page 0 not reused), early terms prefetched with the filter', async () => {
@@ -175,13 +184,14 @@ test('small US slice → whole US board read (page 0 not reused), early terms pr
   ] }];
   const { ctx, calls } = makeCtx({
     '': { total: 930, n: 930, facets },
+    '|locationCountry=us,de': { total: 930, n: 0 },
     '|locationCountry=us': { total: 30, n: 30, tag: 'us' },
   });
   // 2 US pages ≤ 2 term queries → the US board is read whole.
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
-  assert.deepEqual(calls.map(keyOf), [['', 0], ['|locationCountry=us', 0], ['|locationCountry=us', 20]]);
+  assert.deepEqual(calls.map(keyOf), [['', 0], ['|locationCountry=us,de', 0], ['|locationCountry=us', 0], ['|locationCountry=us', 20]]);
   assert.equal(jobs.length, 30);
-  assert.deepEqual(jobs.usFacet, { name: 'locationCountry', value: 'United States', count: 30 });
+  assert.deepEqual(jobs.usFacet, { name: 'locationCountry', value: 'United States', count: 30, unlocatedOnBoard: 0, unlocatedFound: 0 });
   assert.equal(jobs.collectionStatus ?? jobs.collection?.status ?? 'complete', 'complete');
 });
 
@@ -192,14 +202,15 @@ test('broad term: prefetch uses the US filter and switches to the whole US board
   ] }];
   const { ctx, calls } = makeCtx({
     '': { total: 1000, n: 1000, facets },
+    '|locationCountry=us,de': { total: 1000, n: 0 },
     'intern|locationCountry=us': { total: 100, n: 100, tag: 'intern' },
     '|locationCountry=us': { total: 100, n: 100, tag: 'us' },
   });
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
   // intern costs 4 more pages + 1 unprobed term ≥ 5 US pages → whole US board.
-  assert.deepEqual(calls.map(keyOf).slice(0, 2), [['', 0], ['intern|locationCountry=us', 0]]);
-  assert.ok(calls.slice(1).every((c) => c.appliedFacets.locationCountry?.[0] === 'us'));
-  assert.equal(calls.length, 2 + 5);
+  assert.deepEqual(calls.map(keyOf).slice(0, 3), [['', 0], ['|locationCountry=us,de', 0], ['intern|locationCountry=us', 0]]);
+  assert.ok(calls.slice(2).every((c) => c.appliedFacets.locationCountry?.length === 1 && c.appliedFacets.locationCountry[0] === 'us'));
+  assert.equal(calls.length, 3 + 5);
   assert.equal(jobs.length, 100);
   assert.equal(jobs.broadTerm, 'intern');
 });
@@ -242,11 +253,12 @@ test('CAREER_OPS_WORKDAY_US_FACET=off → no country filter anywhere', async () 
 test('student facet empty under the US filter → keyword fallback keeps the US filter', async () => {
   const { ctx, calls } = makeCtx({
     '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1546, n: 0 },
     [`|${US}&workerSubType=int1`]: { total: 0, n: 0 },
     [`intern|${US}`]: { total: 2, n: 2, tag: 'intern' },
   });
   const jobs = await quiet(() => workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx));
-  assert.deepEqual(calls.map(keyOf), [['', 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0]]);
+  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0]]);
   assert.equal(jobs.length, 2);
 });
 
@@ -255,4 +267,86 @@ test('no keywords (full-board entry) → unchanged: no country filter', async ()
   const jobs = await workday.fetch({ ...ENTRY, keywords: false }, ctx);
   assert.deepEqual(calls.map(keyOf), [['', 0], ['', 20]]);
   assert.equal(jobs.usFacet, undefined);
+});
+
+// ── postings that list no location: the country filter cannot see them (2026-12-04 validation: AutoNation,
+// ABB, Aptiv, Qiagen intern rows with no location, found by the unfiltered read, lost by the US read) ──
+
+test('board with unlocated postings: the student query runs once more unfiltered, keeping only unlocated rows', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1540, n: 0 }, // 6 postings carry no country
+    [`|${US}&workerSubType=int1`]: { total: 3, n: 3, tag: 'usint' },
+    // Unfiltered: 25 intern postings, the ones at 2 and 21 list no location; the rest are abroad or already found.
+    '|workerSubType=int1': { total: 25, n: 25, tag: 'allint', noLoc: (i) => i === 2 || i === 21 },
+  });
+  const before = workdayRequestStats();
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf), [
+    ['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], ['|workerSubType=int1', 0], ['|workerSubType=int1', 20],
+  ]);
+  assert.deepEqual(jobs.map((j) => j.title), ['usint job 0', 'usint job 1', 'usint job 2', 'allint job 2', 'allint job 21']);
+  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576, unlocatedOnBoard: 6, unlocatedFound: 2 });
+  const after = workdayRequestStats();
+  assert.equal(after.unlocatedBoards - before.unlocatedBoards, 1);
+  assert.equal(after.unlocatedFound - before.unlocatedFound, 2);
+});
+
+test('keyword board with unlocated postings: every term runs once more unfiltered', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1545, n: 0 },
+    [`intern|${US}`]: { total: 1, n: 1, tag: 'intern' },
+    [`student|${US}`]: { total: 1, n: 1, tag: 'student' },
+    intern: { total: 2, n: 2, tag: 'allintern', noLoc: (i) => i === 1 },
+    student: { total: 1, n: 1, tag: 'allstudent' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
+  assert.deepEqual(calls.map(keyOf).slice(-2), [['intern', 0], ['student', 0]]);
+  assert.deepEqual(jobs.map((j) => j.title), ['intern job 0', 'student job 0', 'allintern job 1']);
+});
+
+test('whole US board read + unlocated postings: the student query runs unfiltered for the unlocated rows', async () => {
+  const facets = [
+    { facetParameter: 'workerSubType', descriptor: 'Job Type', values: [{ descriptor: 'Intern', id: 'i', count: 5 }] },
+    { facetParameter: 'locationCountry', descriptor: 'Country', values: [
+      { descriptor: 'United States', id: 'us', count: 10 }, { descriptor: 'Germany', id: 'de', count: 900 },
+    ] },
+  ];
+  const { ctx, calls } = makeCtx({
+    '': { total: 911, n: 911, facets },
+    '|locationCountry=de,us': { total: 910, n: 0 },
+    '|locationCountry=us,de': { total: 910, n: 0 },
+    '|locationCountry=us': { total: 10, n: 10, tag: 'us' },
+    '|workerSubType=i': { total: 5, n: 5, tag: 'int', noLoc: (i) => i === 4 },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf).slice(-1), [['|workerSubType=i', 0]]);
+  assert.equal(jobs.length, 11);
+  assert.equal(jobs.at(-1).title, 'int job 4');
+});
+
+test('probe without a usable total → treated as having unlocated postings (never a silent loss)', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 1, n: 1, tag: 'usint' },
+    '|workerSubType=int1': { total: 1, n: 1, tag: 'allint', noLoc: () => true },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf).at(-1), ['|workerSubType=int1', 0]);
+  assert.equal(jobs.length, 2);
+});
+
+test('a failed probe or unlocated pass marks the read incomplete instead of reporting it whole', async () => {
+  const { ctx } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1540, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 1, n: 1, tag: 'usint' },
+    // '|workerSubType=int1' missing → the stub throws
+  });
+  const jobs = await quiet(() => workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx));
+  assert.equal(jobs.length, 1);
+  assert.ok(jobs.workdayTruncated, 'cut-short signal set');
+  assert.equal(jobs.collection, undefined);
 });
