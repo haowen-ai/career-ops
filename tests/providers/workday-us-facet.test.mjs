@@ -154,7 +154,8 @@ test('student facet query also carries the US filter; US count drives the board 
   });
   const before = workdayRequestStats().usFacetBoards;
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
-  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`|${US}&workerSubType=int1`, 20], [`intern|${US}`, 0]]);
+  // Both first pages are read up front (to weigh a whole read), then the rest is paged.
+  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0], [`|${US}&workerSubType=int1`, 20]]);
   assert.equal(jobs.length, 32);
   assert.equal(jobs.keywordSearch.mode, 'facet');
   assert.equal(jobs.keywordSearch.boardTotal, 576);
@@ -291,7 +292,7 @@ test('board with unlocated postings: the student query runs once more unfiltered
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
   assert.deepEqual(calls.map(keyOf), [
     ['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0],
-    ['|workerSubType=int1', 0], ['|workerSubType=int1', 20], ['intern', 0],
+    ['|workerSubType=int1', 0], ['intern', 0], ['|workerSubType=int1', 20],
   ]);
   assert.deepEqual(jobs.map((j) => j.title), ['usint job 0', 'usint job 1', 'usint job 2', 'allint job 2', 'allint job 21', 'allkw job 0']);
   assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576, unlocatedOnBoard: 6, unlocatedFound: 3 });
@@ -361,4 +362,63 @@ test('a failed probe or unlocated pass marks the read incomplete instead of repo
   assert.equal(jobs.length, 1);
   assert.ok(jobs.workdayTruncated, 'cut-short signal set');
   assert.equal(jobs.collection, undefined);
+});
+
+// ── cost bounds (2026-12-04 validation: the first term beside the facet and the unfiltered unlocated pass doubled
+// the requests on boards where "intern" also matches "internal"/"international"). Both bounds are lossless: the
+// whole board holds every posting the queries would find, and is read only when it costs no more. ──
+
+test('facet board: facet + first term pages ≥ the whole US board → the whole US board is read instead', async () => {
+  const facets = [
+    { facetParameter: 'workerSubType', descriptor: 'Job Type', values: [{ descriptor: 'Intern', id: 'i', count: 30 }] },
+    { facetParameter: 'locationCountry', descriptor: 'Country', values: [
+      { descriptor: 'United States', id: 'us', count: 100 }, { descriptor: 'Germany', id: 'de', count: 900 },
+    ] },
+  ];
+  const { ctx, calls } = makeCtx({
+    '': { total: 1000, n: 1000, facets },
+    '|locationCountry=us,de': { total: 1000, n: 0 },
+    '|locationCountry=us&workerSubType=i': { total: 30, n: 30, tag: 'int' },
+    'intern|locationCountry=us': { total: 90, n: 90, tag: 'intern' },
+    '|locationCountry=us': { total: 100, n: 100, tag: 'us' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  // facet 1 more page + intern 4 more pages = 5 ≥ 5 US pages → whole US board, nothing else.
+  assert.deepEqual(calls.map(keyOf), [
+    ['', 0], ['|locationCountry=us,de', 0], ['|locationCountry=us&workerSubType=i', 0], ['intern|locationCountry=us', 0],
+    ['|locationCountry=us', 0], ['|locationCountry=us', 20], ['|locationCountry=us', 40], ['|locationCountry=us', 60], ['|locationCountry=us', 80],
+  ]);
+  assert.equal(jobs.length, 100);
+});
+
+test('facet board: cheap facet + term → their first pages are reused, not read twice', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [SF_ALL]: { total: 1546, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 30, n: 30, tag: 'usint' },
+    [`intern|${US}`]: { total: 25, n: 25, tag: 'usintern' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0],
+    [`|${US}&workerSubType=int1`, 20], [`intern|${US}`, 20]]);
+  assert.equal(jobs.length, 55);
+});
+
+test('unlocated pass: unfiltered queries costing ≥ the rest of the whole board → whole board read, unlocated rows kept', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 100, n: 100, facets: [
+      { facetParameter: 'workerSubType', descriptor: 'Job Type', values: [{ descriptor: 'Full time', id: 'ft', count: 90 }, { descriptor: 'Intern', id: 'int1', count: 10 }] },
+      { ...SF_FACETS[1], values: [{ descriptor: 'Canada', id: 'ca1', count: 28 }, { descriptor: 'United States of America', id: US_ID, count: 70 }, { descriptor: 'India', id: 'in1', count: 0 }] },
+    ], noLoc: (i) => i === 5 || i === 77 },
+    [SF_ALL]: { total: 98, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 3, n: 3, tag: 'usint' },
+    [`intern|${US}`]: { total: 0, n: 0 },
+    '|workerSubType=int1': { total: 30, n: 30, tag: 'allint' },
+    intern: { total: 80, n: 80, tag: 'allintern' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  // Unfiltered facet 1 more page + intern 3 more = 4 ≥ 4 more board pages (page 0 in hand) → the board is read whole.
+  assert.deepEqual(calls.map(keyOf).slice(4), [['|workerSubType=int1', 0], ['intern', 0], ['', 20], ['', 40], ['', 60], ['', 80]]);
+  assert.deepEqual(jobs.map((j) => j.title), ['usint job 0', 'usint job 1', 'usint job 2', 'all job 5', 'all job 77']);
+  assert.equal(jobs.usFacet.unlocatedFound, 2);
 });

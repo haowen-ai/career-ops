@@ -1582,11 +1582,48 @@ export default {
        * The same student queries without the country filter, keeping only rows that list no location, added to
        * `jobs` (deduped). Only on a US board that has such postings. A failed pass marks the read cut short.
        */
+      /**
+       * Reads each item's page 0 under its own filter. Once the pages still to come (plus one per item not yet
+       * read) reach `wholePages`, stops and says so: the caller reads the whole board instead, which holds every
+       * posting the items would find. `wholePages` null = no whole read possible. The pages read are returned
+       * for runQueries, so none is read twice. A failed page stops the weighing; runQueries asks again.
+       */
+      const prefetchOrWhole = async (items, wholePages) => {
+        const prefetched = new Map();
+        if (wholePages === null || entry.keyword_full_read_when_cheaper === false) return { prefetched, whole: false };
+        let pagesLeft = 0;
+        for (const [index, item] of items.entries()) {
+          await sleep(INTER_PAGE_DELAY_MS, ctx);
+          let first;
+          try {
+            first = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, item.applied, item.searchText) }, RETRY_POLICY);
+          } catch {
+            break;
+          }
+          prefetched.set(item.key, first);
+          const total = typeof first?.total === 'number' ? first.total : null;
+          if (total === null) break;
+          pagesLeft += Math.max(0, Math.ceil(total / PAGE_SIZE) - 1);
+          if (pagesLeft + items.length - index - 1 >= wholePages) return { prefetched, whole: true, item };
+        }
+        return { prefetched, whole: false };
+      };
+      /** Pages a whole read of a board of `total` postings costs (page 0 in hand or not); null when it cannot be read whole. */
+      const wholeReadPages = (total, pageInHand) => (Number.isInteger(total) && total < WORKDAY_OFFSET_CEILING
+        && Math.ceil(total / PAGE_SIZE) <= maxPages
+        ? (pageInHand ? Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) : Math.max(1, Math.ceil(total / PAGE_SIZE)))
+        : null);
       const addUnlocated = async (jobs, items) => {
         if (!us) return jobs;
         let failed = probeFailed;
         if (unlocatedOnBoard > 0) {
-          const res = await runQueries(items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined })));
+          const plain = items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined }));
+          // The unfiltered queries can be broad ("intern" matches "internal" worldwide); the unfiltered board, whose
+          // page 0 is in hand, holds every unlocated posting they would find.
+          const pre = await prefetchOrWhole(plain, wholeReadPages(wholeBoardTotal, true));
+          const res = pre.whole
+            ? await runQueries([{ key: 'unlocated:board', searchText: '', applied: {}, prefetched: firstPage }])
+            : await runQueries(plain.map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
           const seen = new Set(jobs.map((job) => workdayDedupKey(job) ?? job.url));
           for (const job of res.out) {
             if (!job[UNLOCATED]) continue;
@@ -1653,7 +1690,15 @@ export default {
           // CXS ORs the ids listed under one facetParameter, so one query
           // covers every matching value (verified live: CVS workerSubType
           // [56, 3929] → total 3985).
-          const res = await runQueries(studentItems(baseFacets));
+          // The term beside the facet can be broad: when facet + term cost at least the whole board, read that.
+          const items = studentItems(baseFacets);
+          const pre = await prefetchOrWhole(items, boardFitsCap ? wholeReadPages(boardTotal, !us) : null);
+          if (pre.whole) {
+            const full = await wholeRead();
+            if (pre.item.searchText) full.broadTerm = pre.item.searchText;
+            return full;
+          }
+          const res = await runQueries(items.map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
           if (res.perKey[facet.facetParameter] > 0) {
             const descriptors = facet.values.map((v) => v.descriptor);
             return addUnlocated(await mark(res, { mode: 'facet', terms: 1, boardTotal, perTerm: { [keywords[0]]: res.perKey[keywords[0]] ?? 0 },
