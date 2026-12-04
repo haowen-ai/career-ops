@@ -422,3 +422,74 @@ test('unlocated pass: unfiltered queries costing ≥ the rest of the whole board
   assert.deepEqual(jobs.map((j) => j.title), ['usint job 0', 'usint job 1', 'usint job 2', 'all job 5', 'all job 77']);
   assert.equal(jobs.usFacet.unlocatedFound, 2);
 });
+
+// ── extra queries are bounded (2026-12-04 full run: the first term beside the facet and the unfiltered unlocated
+// pass took requests from 6,488 to 18,844; "intern" matches "internal" / "international" in descriptions, so on
+// big boards it reads thousands of postings to find a handful). Every untagged intern the validation found sat
+// under a term costing ≤ 9 pages; a term costing more than EXTRA_QUERY_MAX_PAGES more pages is left out. ──
+
+test('facet board: a first term costing more than the bound is left out (the facet result stands)', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 30000, n: 30000, facets: SF_FACETS },
+    [SF_ALL]: { total: 30000, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 30, n: 30, tag: 'usint' },
+    [`intern|${US}`]: { total: 1500, n: 1500, tag: 'broad' }, // 74 more pages
+  });
+  const jobs = await quiet(() => workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx));
+  assert.deepEqual(calls.map(keyOf), [['', 0], [SF_ALL, 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0], [`|${US}&workerSubType=int1`, 20]]);
+  assert.equal(jobs.length, 30);
+  assert.equal(jobs.keywordSearch.mode, 'facet');
+  assert.deepEqual(jobs.keywordSearch.skippedBroad, ['intern']);
+  assert.ok(!jobs.workdayTruncated);
+});
+
+test('facet board: a first term within the bound is still read in full', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 30000, n: 30000, facets: SF_FACETS },
+    [SF_ALL]: { total: 30000, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 3, n: 3, tag: 'usint' },
+    [`intern|${US}`]: { total: 220, n: 220, tag: 'kw' }, // 10 more pages
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.equal(calls.filter((c) => c.searchText === 'intern').length, 11);
+  assert.equal(jobs.length, 223);
+});
+
+test('unlocated pass: a broad unfiltered term is left out, the unfiltered facet query always runs', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 30000, n: 30000, facets: SF_FACETS },
+    [SF_ALL]: { total: 29990, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 3, n: 3, tag: 'usint' },
+    [`intern|${US}`]: { total: 0, n: 0 },
+    '|workerSubType=int1': { total: 300, n: 300, tag: 'allint', noLoc: (i) => i === 250 }, // facet: never bounded
+    intern: { total: 1500, n: 1500, tag: 'allkw', noLoc: () => true },
+  });
+  const jobs = await quiet(() => workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx));
+  assert.equal(calls.filter((c) => c.searchText === 'intern' && !c.appliedFacets[SF_PARAM]).length, 1);
+  assert.equal(calls.filter((c) => !c.searchText && c.appliedFacets.workerSubType && !c.appliedFacets[SF_PARAM]).length, 15);
+  assert.deepEqual(jobs.map((j) => j.title), ['usint job 0', 'usint job 1', 'usint job 2', 'allint job 250']);
+  assert.deepEqual(jobs.usFacet.skippedBroad, ['intern']);
+});
+
+test('keyword board: the main term reads stay unbounded (only the extra queries are bounded)', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 30000, n: 30000, facets: BH_FACETS },
+    intern: { total: 400, n: 400, tag: 'intern' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.equal(calls.length, 1 + 20);
+  assert.equal(jobs.length, 400);
+});
+
+test('facet empty and the first term left out as broad → the keyword fallback reads that term in full', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 30000, n: 30000, facets: SF_FACETS },
+    [SF_ALL]: { total: 30000, n: 0 },
+    [`|${US}&workerSubType=int1`]: { total: 0, n: 0 },
+    [`intern|${US}`]: { total: 300, n: 300, tag: 'kw' },
+  });
+  const jobs = await quiet(() => workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx));
+  assert.equal(calls.filter((c) => c.searchText === 'intern').length, 15); // page 0 reused, 14 more
+  assert.equal(jobs.length, 300);
+  assert.equal(jobs.keywordSearch.mode, 'keywords');
+});

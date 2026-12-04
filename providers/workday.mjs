@@ -158,6 +158,12 @@ const INTER_PAGE_DELAY_MS = 250;
 // split below for the way around it.
 const WORKDAY_OFFSET_CEILING = 2000;
 
+// Pages past page 0 an extra query may cost before it is left out: the first term read beside the job-type facet
+// and the unfiltered unlocated pass. "intern" matches "internal" / "international" in descriptions, so on a big
+// board it reads thousands of postings to find a handful; every untagged intern the 2026-12-04 validation found
+// sat under a term costing ≤ 9 pages. Per entry: `extra_query_max_pages`.
+const EXTRA_QUERY_MAX_PAGES = 10;
+
 // How many times a slice may itself be split. Two levels turn a clamped board
 // into (values of facet A) x (values of facet B) queries, which cleared every
 // clamped tenant observed; the bound exists because a tenant that reports a
@@ -1243,6 +1249,8 @@ export default {
     const makeBody = (offset, appliedFacets, searchText = '') => JSON.stringify({ limit: PAGE_SIZE, offset, searchText, appliedFacets });
     const sinceMs = typeof ctx?.sinceMs === 'number' ? ctx.sinceMs : null;
     const maxPages = resolveMaxPages(entry);
+    const extraMaxPages = Number.isInteger(entry.extra_query_max_pages) && entry.extra_query_max_pages >= 0
+      ? entry.extra_query_max_pages : EXTRA_QUERY_MAX_PAGES;
 
     // Honor a context page cap — verify-portals' liveness probe sets
     // `ctx.maxPages: 1` so it only needs to know a board is live, not its full
@@ -1583,14 +1591,19 @@ export default {
        * `jobs` (deduped). Only on a US board that has such postings. A failed pass marks the read cut short.
        */
       /**
-       * Reads each item's page 0 under its own filter. Once the pages still to come (plus one per item not yet
-       * read) reach `wholePages`, stops and says so: the caller reads the whole board instead, which holds every
-       * posting the items would find. `wholePages` null = no whole read possible. The pages read are returned
-       * for runQueries, so none is read twice. A failed page stops the weighing; runQueries asks again.
+       * Reads each item's page 0 under its own filter, for two decisions. (1) Bound: a keyword item marked `bounded`
+       * whose page 0 says it costs more than `extraMaxPages` more pages is left out (listed in `skipped`); these are
+       * the extra queries (the term beside the facet, the unfiltered unlocated pass), never a board's main reads.
+       * (2) Whole read: once the pages the kept items still cost (plus one per item not yet read) reach
+       * `wholePages`, stops and says so: the caller reads the whole board instead, which holds every posting the
+       * items would find. `wholePages` null = no whole read possible. The pages read are returned for runQueries,
+       * so none is read twice. A failed page or a missing total keeps the item and stops the whole-read weighing.
        */
       const prefetchOrWhole = async (items, wholePages) => {
         const prefetched = new Map();
-        if (wholePages === null || entry.keyword_full_read_when_cheaper === false) return { prefetched, whole: false };
+        const skipped = [];
+        let weigh = wholePages !== null && entry.keyword_full_read_when_cheaper !== false;
+        if (!weigh && !items.some((item) => item.bounded)) return { prefetched, whole: false, skipped };
         let pagesLeft = 0;
         for (const [index, item] of items.entries()) {
           await sleep(INTER_PAGE_DELAY_MS, ctx);
@@ -1598,15 +1611,21 @@ export default {
           try {
             first = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, item.applied, item.searchText) }, RETRY_POLICY);
           } catch {
-            break;
+            weigh = false;
+            continue;
           }
           prefetched.set(item.key, first);
           const total = typeof first?.total === 'number' ? first.total : null;
-          if (total === null) break;
-          pagesLeft += Math.max(0, Math.ceil(total / PAGE_SIZE) - 1);
-          if (pagesLeft + items.length - index - 1 >= wholePages) return { prefetched, whole: true, item };
+          if (total === null) { weigh = false; continue; }
+          const more = Math.max(0, Math.ceil(total / PAGE_SIZE) - 1);
+          if (item.bounded && item.searchText && more > extraMaxPages) {
+            skipped.push(item.key);
+            continue;
+          }
+          pagesLeft += more;
+          if (weigh && pagesLeft + items.length - index - 1 >= wholePages) return { prefetched, whole: true, item, skipped };
         }
-        return { prefetched, whole: false };
+        return { prefetched, whole: false, skipped };
       };
       /** Pages a whole read of a board of `total` postings costs (page 0 in hand or not); null when it cannot be read whole. */
       const wholeReadPages = (total, pageInHand) => (Number.isInteger(total) && total < WORKDAY_OFFSET_CEILING
@@ -1617,13 +1636,17 @@ export default {
         if (!us) return jobs;
         let failed = probeFailed;
         if (unlocatedOnBoard > 0) {
-          const plain = items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined }));
+          const plain = items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined, bounded: true }));
           // The unfiltered queries can be broad ("intern" matches "internal" worldwide); the unfiltered board, whose
           // page 0 is in hand, holds every unlocated posting they would find.
           const pre = await prefetchOrWhole(plain, wholeReadPages(wholeBoardTotal, true));
           const res = pre.whole
             ? await runQueries([{ key: 'unlocated:board', searchText: '', applied: {}, prefetched: firstPage }])
-            : await runQueries(plain.map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
+            : await runQueries(plain.filter((item) => !pre.skipped.includes(item.key)).map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
+          if (pre.skipped.length > 0) {
+            usFacet.skippedBroad = pre.skipped.map((key) => key.replace(/^unlocated:/, ''));
+            console.error(`ℹ️  workday: ${entry.name} unlocated pass left out ${JSON.stringify(usFacet.skippedBroad)} (over ${extraMaxPages} more pages unfiltered)`);
+          }
           const seen = new Set(jobs.map((job) => workdayDedupKey(job) ?? job.url));
           for (const job of res.out) {
             if (!job[UNLOCATED]) continue;
@@ -1691,22 +1714,27 @@ export default {
           // covers every matching value (verified live: CVS workerSubType
           // [56, 3929] → total 3985).
           // The term beside the facet can be broad: when facet + term cost at least the whole board, read that.
-          const items = studentItems(baseFacets);
+          const items = studentItems(baseFacets).map((item) => (item.searchText ? { ...item, bounded: true } : item));
           const pre = await prefetchOrWhole(items, boardFitsCap ? wholeReadPages(boardTotal, !us) : null);
           if (pre.whole) {
             const full = await wholeRead();
             if (pre.item.searchText) full.broadTerm = pre.item.searchText;
             return full;
           }
-          const res = await runQueries(items.map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
+          const res = await runQueries(items.filter((item) => !pre.skipped.includes(item.key))
+            .map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
           if (res.perKey[facet.facetParameter] > 0) {
             const descriptors = facet.values.map((v) => v.descriptor);
-            return addUnlocated(await mark(res, { mode: 'facet', terms: 1, boardTotal, perTerm: { [keywords[0]]: res.perKey[keywords[0]] ?? 0 },
-              facet: { name: facet.facetParameter, values: descriptors } }), studentItems(baseFacets));
+            if (pre.skipped.length > 0) console.error(`ℹ️  workday: ${entry.name} left out ${JSON.stringify(pre.skipped)} beside the facet (over ${extraMaxPages} more pages)`);
+            const marked = await mark(res, { mode: 'facet', terms: 1, boardTotal, perTerm: { [keywords[0]]: res.perKey[keywords[0]] ?? 0 },
+              facet: { name: facet.facetParameter, values: descriptors }, ...(pre.skipped.length > 0 ? { skippedBroad: pre.skipped } : {}) });
+            return addUnlocated(marked, studentItems(baseFacets));
           }
           console.error(`⚠️  workday: ${entry.name} facet ${facet.facetParameter} returned nothing — falling back to keyword search`);
           // The first term already ran beside the facet: read the other terms and merge.
-          const rest = await runQueries(keywords.slice(1).map((term) => ({ key: term, searchText: term, applied: baseFacets })));
+          // A first term left out as broad is a main read now: read it with the others.
+          const restTerms = pre.skipped.includes(keywords[0]) ? keywords : keywords.slice(1);
+          const rest = await runQueries(restTerms.map((term) => ({ key: term, searchText: term, applied: baseFacets, prefetched: pre.prefetched.get(term) })));
           const seen = new Set(res.out.map((job) => workdayDedupKey(job) ?? job.url));
           for (const job of rest.out) {
             const key = workdayDedupKey(job) ?? job.url;

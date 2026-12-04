@@ -268,8 +268,9 @@ test('facet used when available: one query with every matching value, plus the f
   const { ctx, calls } = makeCtx(facetBoard());
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 1000 }, ctx);
   assert.deepEqual(calls.map((c) => [c.searchText, JSON.stringify(c.appliedFacets), c.offset]), [
-    ['', '{}', 0], ['', '{"workerSubType":["wst-int","wst-rx"]}', 0], ['', '{"workerSubType":["wst-int","wst-rx"]}', 20],
-    ['intern', '{}', 0],
+    // Both first pages up front (the term's says whether it is within the bound), then the rest.
+    ['', '{}', 0], ['', '{"workerSubType":["wst-int","wst-rx"]}', 0], ['intern', '{}', 0],
+    ['', '{"workerSubType":["wst-int","wst-rx"]}', 20],
   ]);
   assert.equal(jobs.length, 28);
   assert.deepEqual(jobs.slice(-3).map((j) => j.title), ['kw job 0', 'kw job 1', 'kw job 2']);
