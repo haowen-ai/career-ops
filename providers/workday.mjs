@@ -1482,21 +1482,17 @@ export default {
       const facet = entry.facet !== false
         ? chooseStudentFacet(firstPage?.facets, buildFacetValuesMatcher(resolveFacetValues(entry)))
         : null;
-      // Nothing posted since the caller's last complete read: the whole board is newest first, so when its
-      // newest posting is already older than the caller's bound, no query can find anything new. Page 0 is
-      // returned as an early-stopped read and no facet or term query is sent.
-      if (boardIsUnchangedSince(parseWorkdayResponse(firstPage, entry, listedAt), ctx)) {
-        const jobs = parseWorkdayResponse(firstPage, entry, listedAt);
-        await enrichPlaceholders(jobs);
-        jobs.unchangedSince = ctx.earlyStopBeforeMs;
-        return markCollection(jobs, 'early_stopped');
-      }
+      // No page-0 board skip: the request sets no date sort, so an old-looking page 0 cannot prove that a fresh
+      // posting is not on a later page (Codex review 2026-12-04). Early stop happens only while walking pages.
+      // A whole-board read replaces the filtered read only when the whole board fits under max_pages; a capped
+      // board read would lose postings the filtered read finds (Codex review 2026-12-04).
+      const boardFitsCap = Number.isInteger(boardTotal) && Math.ceil(boardTotal / PAGE_SIZE) <= maxPages;
       // Unknown total counts as big. Small board → the full fetch below, from
       // the page already in hand. So does a board whose remaining pages cost no
       // more requests than the filtered read would: the whole board holds every
       // posting the facet or the terms would find (Workday throttles per IP).
       const filteredQueries = facet ? 1 : keywords.length;
-      const cheaperFull = entry.keyword_full_read_when_cheaper !== false && fullReadIsCheaper(boardTotal, filteredQueries);
+      const cheaperFull = boardFitsCap && entry.keyword_full_read_when_cheaper !== false && fullReadIsCheaper(boardTotal, filteredQueries);
       if (!cheaperFull && (minTotal === null || boardTotal === null || boardTotal > minTotal)) {
         if (facet) {
           // CXS ORs the ids listed under one facetParameter, so one query
@@ -1515,7 +1511,7 @@ export default {
         // terms still to read would cost at least the rest of the board, the board is read whole instead: it
         // holds every posting the terms would find, it is sorted newest first, and it can stop early.
         const prefetched = new Map();
-        const fullRemaining = entry.keyword_full_read_when_cheaper !== false && Number.isInteger(boardTotal)
+        const fullRemaining = boardFitsCap && entry.keyword_full_read_when_cheaper !== false && Number.isInteger(boardTotal)
           && boardTotal < WORKDAY_OFFSET_CEILING ? Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1) : null;
         if (fullRemaining !== null) {
           let termPagesLeft = 0;

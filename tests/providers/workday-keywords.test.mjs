@@ -476,27 +476,12 @@ test('a cut-short read carries no collection status (no watermark move)', async 
   assert.equal(jobs.collection, undefined);
 });
 
-test('board unchanged since the bound: page 0 newest row is older → no facet or term query', async () => {
+test('an old-looking page 0 never skips the board: the terms are still read (Codex review 2026-12-04)', async () => {
   const make = dated((k) => 6 + Math.floor(k / 5));
-  const { ctx, calls } = makeCtx({ '': { total: 900, n: 900, make } });
-  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'] }, { ...ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 3 * 86_400_000 });
-  assert.equal(calls.length, 1);
-  assert.equal(jobs.length, 20);
-  assert.equal(jobs.collection.status, 'early_stopped');
-});
-
-test('board with a posting newer than the bound is read as usual; an undated ("30+ Days Ago") top row is ignored', async () => {
-  const fresh = dated((k) => (k === 0 ? 1 : 9));
-  const a = makeCtx({ '': { total: 900, n: 900, make: fresh }, intern: { total: 1, n: 1 } });
-  await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...a.ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
-  assert.ok(a.calls.some((c) => c.searchText === 'intern'));
-  const undated = (tag, offset, n) => dated(() => 9)(tag, offset, n).map((j, i) => (offset + i === 0 ? { ...j, postedOn: 'Posted 30+ Days Ago' } : j));
-  const b = makeCtx({ '': { total: 900, n: 900, make: undated }, intern: { total: 1, n: 1 } });
-  await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...b.ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
-  assert.equal(b.calls.length, 1, 'a pinned 30+ day row on top does not hide that nothing is new');
-  const c = makeCtx({ '': { total: 900, n: 900, make: dated(() => 9) }, intern: { total: 1, n: 1 } });
-  await workday.fetch({ ...ENTRY, keywords: ['intern'] }, c.ctx); // no bound → usual read
-  assert.ok(c.calls.some((x) => x.searchText === 'intern'));
+  const { ctx, calls } = makeCtx({ '': { total: 900, n: 900, make }, intern: { total: 1, n: 1 }, student: { total: 1, n: 1 } });
+  await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'] }, { ...ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 3 * 86_400_000 });
+  assert.ok(calls.some((c) => c.searchText === 'intern'));
+  assert.ok(calls.some((c) => c.searchText === 'student'));
 });
 
 test('"Posted Today" rows on later pages keep the same date, so the order holds and the walk still stops', async () => {
@@ -542,4 +527,32 @@ test('a page of known rows not yet older than the bound does not stop', async ()
   const now = Date.now();
   const es = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: (j) => j.k });
   assert.equal(es.page([{ postedAt: now - 5 * 86_400_000, k: true }, { postedAt: now - 5 * 86_400_000, k: false }]), false, 'one unknown row');
+});
+
+// Codex review 2026-12-04: a whole-board read must not replace the filtered read when max_pages would cap it,
+// and an old-looking page 0 must never skip the board (no date sort is requested).
+const reviewRow = (i, postedOn = 'Posted Today') => ({
+  title: i === 30 ? 'Engineering Intern' : `Engineer ${i}`, externalPath: `/job/city/role_R${1000 + i}`, postedOn,
+});
+async function reviewRun(entryExtra, ctxExtra = {}, postedOn) {
+  const ctx = {
+    workdayGate: null, sleep: async () => {}, includeUndated: true, ...ctxExtra,
+    fetchJson: async (_u, o) => {
+      const b = JSON.parse(o.body);
+      if (b.searchText) return { total: 1, jobPostings: [reviewRow(30, postedOn)] };
+      return { total: 40, jobPostings: Array.from({ length: 20 }, (_, i) => reviewRow(b.offset + i, postedOn)) };
+    },
+  };
+  const entry = { name: 'Acme', careers_url: 'https://acme.wd1.myworkdayjobs.com/acme', keywords: ['intern'], ...entryExtra };
+  return mod.default.fetch(entry, ctx);
+}
+
+test('review 12/04: whole-board switch is skipped when max_pages would cap the board', async () => {
+  const jobs = await reviewRun({ max_pages: 1 });
+  assert.ok(jobs.some((j) => j.title === 'Engineering Intern'), 'the intern on board page 2 is found');
+});
+
+test('review 12/04: an old-looking page 0 never skips the filtered read', async () => {
+  const jobs = await reviewRun({ max_pages: 1 }, { earlyStopBeforeMs: Date.now(), isKnownListing: () => false }, 'Posted 10 Days Ago');
+  assert.ok(jobs.some((j) => j.title === 'Engineering Intern'));
 });
