@@ -474,3 +474,40 @@ test('a cut-short read carries no collection status (no watermark move)', async 
   const jobs = await quiet(() => workday.fetch({ ...ENTRY, max_pages: 2, keywords: ['intern'] }, ctx));
   assert.equal(jobs.collection, undefined);
 });
+
+test('board unchanged since the bound: page 0 newest row is older → no facet or term query', async () => {
+  const make = dated((k) => 6 + Math.floor(k / 5));
+  const { ctx, calls } = makeCtx({ '': { total: 900, n: 900, make } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'] }, { ...ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
+  assert.equal(calls.length, 1);
+  assert.equal(jobs.length, 20);
+  assert.equal(jobs.collection.status, 'early_stopped');
+});
+
+test('board with a posting newer than the bound, or an undated top row, is read as usual', async () => {
+  const fresh = dated((k) => (k === 0 ? 1 : 9));
+  const a = makeCtx({ '': { total: 900, n: 900, make: fresh }, intern: { total: 1, n: 1 } });
+  await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...a.ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
+  assert.ok(a.calls.some((c) => c.searchText === 'intern'));
+  const undated = (tag, offset, n) => dated(() => 9)(tag, offset, n).map((j, i) => (offset + i === 0 ? { ...j, postedOn: 'Posted 30+ Days Ago' } : j));
+  const b = makeCtx({ '': { total: 900, n: 900, make: undated }, intern: { total: 1, n: 1 } });
+  await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...b.ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
+  assert.ok(b.calls.some((c) => c.searchText === 'intern'));
+  const c = makeCtx({ '': { total: 900, n: 900, make: dated(() => 9) }, intern: { total: 1, n: 1 } });
+  await workday.fetch({ ...ENTRY, keywords: ['intern'] }, c.ctx); // no bound → usual read
+  assert.ok(c.calls.some((x) => x.searchText === 'intern'));
+});
+
+test('"Posted Today" rows on later pages keep the same date, so the order holds and the walk still stops', async () => {
+  const make = dated((k) => (k < 30 ? 0 : Math.floor(k / 10)));
+  const { ctx, calls } = makeCtx({ '': { total: 400, n: 400, make } });
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => (t += 5_000); // every read of the clock is 5 s later, as when pages arrive seconds apart
+  try {
+    const known = (job) => Number(/(\d+)$/.exec(job.title)[1]) >= 30;
+    const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: realNow() - 4 * 86_400_000 });
+    assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40]);
+    assert.equal(jobs.collection.status, 'early_stopped');
+  } finally { Date.now = realNow; }
+});

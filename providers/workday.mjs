@@ -220,6 +220,26 @@ export function fullReadIsCheaper(boardTotal, filteredQueries) {
   return remainingPages <= filteredQueries;
 }
 
+/**
+ * True when an incremental caller (ctx.earlyStopBeforeMs + ctx.isKnownListing) can skip a whole board: page 0 of
+ * the unfiltered board (newest first) is non-empty, its dates never go up, every row is dated, and even its newest
+ * row is older than the bound. Anything posted later would sit above it on page 0.
+ * @param {Array<{postedAt?: number}>} pageJobs - Parsed page 0 of the whole board, in list order.
+ * @param {any} ctx
+ */
+export function boardIsUnchangedSince(pageJobs, ctx) {
+  const before = Number(ctx?.earlyStopBeforeMs);
+  if (!Number.isFinite(before) || typeof ctx?.isKnownListing !== 'function') return false;
+  if (!Array.isArray(pageJobs) || pageJobs.length === 0) return false;
+  let last = Infinity;
+  for (const job of pageJobs) {
+    if (typeof job?.postedAt !== 'number') return false;
+    if (job.postedAt > last) return false;
+    last = job.postedAt;
+  }
+  return pageJobs[0].postedAt < before;
+}
+
 /** `entry.keyword_min_total` when it is a positive integer, else null (= always search). */
 function resolveKeywordMinTotal(entry) {
   const v = entry?.keyword_min_total;
@@ -729,13 +749,15 @@ function reqFromWorkday(j) {
   return reqTokenFromPath(j.externalPath);
 }
 
-function parsePostedOn(label) {
+// `now`: one reference time for a whole read, so two "Posted Today" rows on different pages get the same date and a
+// newest-first list stays in order across pages (the early-stop order check compares them).
+function parsePostedOn(label, now = Date.now()) {
   if (!label) return undefined;
-  if (/posted\s+today/i.test(label)) return Date.now();
-  if (/posted\s+yesterday/i.test(label)) return Date.now() - 86_400_000;
+  if (/posted\s+today/i.test(label)) return now;
+  if (/posted\s+yesterday/i.test(label)) return now - 86_400_000;
   const m = label.match(/posted\s+(\d+)(\+?)\s*day/i);
   if (!m || m[2] === '+') return undefined; // "30+ Days Ago" — unbounded, no usable date
-  return Date.now() - Number(m[1]) * 86_400_000;
+  return now - Number(m[1]) * 86_400_000;
 }
 
 // Workday URL path encodes location as /job/{Location-Slug}/{title-slug}.
@@ -1030,7 +1052,7 @@ export function postedAtFromDetail(detail) {
   return Number.isFinite(ms) ? ms : undefined;
 }
 
-export function parseWorkdayResponse(json, entry) {
+export function parseWorkdayResponse(json, entry, now = Date.now()) {
   const ep = resolveEndpoint(entry);
   const jobBase = ep?.jobBase || '';
   const postings = Array.isArray(json?.jobPostings) ? json.jobPostings : [];
@@ -1057,7 +1079,7 @@ export function parseWorkdayResponse(json, entry) {
       // externalId: that field promises a posting id from the ATS API.
       ...(postingTokenFromPath(j.externalPath) ? { listingId: postingTokenFromPath(j.externalPath) } : {}),
       location: withFullyRemote(j.locationsText || locationFromPath(j.externalPath), j.remoteType),
-      postedAt: parsePostedOn(j.postedOn),
+      postedAt: parsePostedOn(j.postedOn, now),
     });
   }
   return jobs;
@@ -1098,6 +1120,7 @@ export default {
     // process-wide pace, 429 cooldown and breaker.
     const gate = workdayGateFor(ctx);
     if (gate) ctx = gate.wrap(ctx);
+    const listedAt = Date.now(); // the reference time for every "Posted N Days Ago" label of this read
 
     const postOpts = {
       method: 'POST',
@@ -1163,7 +1186,7 @@ export default {
       const first = prefetched !== undefined
         ? prefetched
         : await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, appliedFacets, searchText) }, RETRY_POLICY);
-      const jobs = parseWorkdayResponse(first, entry);
+      const jobs = parseWorkdayResponse(first, entry, listedAt);
 
       const total = typeof first?.total === 'number' ? first.total : null;
       const facets = Array.isArray(first?.facets) ? first.facets : [];
@@ -1235,7 +1258,7 @@ export default {
             stopReason = STOP_REASON.FETCH_ERROR;
             break;
           }
-          const pageJobs = parseWorkdayResponse(json, entry);
+          const pageJobs = parseWorkdayResponse(json, entry, listedAt);
           jobs.push(...pageJobs);
           lastRawCount = Array.isArray(json?.jobPostings) ? json.jobPostings.length : 0;
           if (total === null && lastRawCount < PAGE_SIZE) break; // short page → last page reached
@@ -1421,6 +1444,15 @@ export default {
       const facet = entry.facet !== false
         ? chooseStudentFacet(firstPage?.facets, buildFacetValuesMatcher(resolveFacetValues(entry)))
         : null;
+      // Nothing posted since the caller's last complete read: the whole board is newest first, so when its
+      // newest posting is already older than the caller's bound, no query can find anything new. Page 0 is
+      // returned as an early-stopped read and no facet or term query is sent.
+      if (boardIsUnchangedSince(parseWorkdayResponse(firstPage, entry, listedAt), ctx)) {
+        const jobs = parseWorkdayResponse(firstPage, entry, listedAt);
+        await enrichPlaceholders(jobs);
+        jobs.unchangedSince = ctx.earlyStopBeforeMs;
+        return markCollection(jobs, 'early_stopped');
+      }
       // Unknown total counts as big. Small board → the full fetch below, from
       // the page already in hand. So does a board whose remaining pages cost no
       // more requests than the filtered read would: the whole board holds every
