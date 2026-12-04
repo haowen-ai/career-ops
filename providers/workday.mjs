@@ -1634,11 +1634,16 @@ export default {
       // the page already in hand. So does a board whose remaining pages cost no
       // more requests than the filtered read would: the whole board holds every
       // posting the facet or the terms would find (Workday throttles per IP).
-      const filteredQueries = facet ? 1 : keywords.length;
-      /** The board's student queries under `applied`: the facet query when there is one, else one per term. */
+      // A job-type tag is not applied to every student posting: the 2026-12-04 validation found 23 intern postings
+      // on 14 facet-read boards (The Hartford, Graco, TTM, Martin Marietta, …) tagged with another value, all with
+      // "Intern" in the title. So the facet query always runs with the first term beside it, merged. Measured on
+      // those 14 boards: one term found all 23 at 141 requests where every term cost 200.
+      const filteredQueries = facet ? 2 : keywords.length;
+      /** The board's student queries under `applied`: the facet query plus the first term, else one per term. */
       function studentItems(applied) {
         return facet
-          ? [{ key: facet.facetParameter, searchText: '', applied: { ...applied, [facet.facetParameter]: facet.values.map((v) => v.id) } }]
+          ? [{ key: facet.facetParameter, searchText: '', applied: { ...applied, [facet.facetParameter]: facet.values.map((v) => v.id) } },
+            { key: keywords[0], searchText: keywords[0], applied }]
           : keywords.map((term) => ({ key: term, searchText: term, applied }));
       }
       const cheaperFull = boardFitsCap && entry.keyword_full_read_when_cheaper !== false
@@ -1648,13 +1653,30 @@ export default {
           // CXS ORs the ids listed under one facetParameter, so one query
           // covers every matching value (verified live: CVS workerSubType
           // [56, 3929] → total 3985).
-          const applied = { ...baseFacets, [facet.facetParameter]: facet.values.map((v) => v.id) };
-          const res = await runQueries([{ key: facet.facetParameter, searchText: '', applied }]);
-          if (res.out.length > 0) {
+          const res = await runQueries(studentItems(baseFacets));
+          if (res.perKey[facet.facetParameter] > 0) {
             const descriptors = facet.values.map((v) => v.descriptor);
-            return addUnlocated(await mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } }), studentItems(baseFacets));
+            return addUnlocated(await mark(res, { mode: 'facet', terms: 1, boardTotal, perTerm: { [keywords[0]]: res.perKey[keywords[0]] ?? 0 },
+              facet: { name: facet.facetParameter, values: descriptors } }), studentItems(baseFacets));
           }
           console.error(`⚠️  workday: ${entry.name} facet ${facet.facetParameter} returned nothing — falling back to keyword search`);
+          // The first term already ran beside the facet: read the other terms and merge.
+          const rest = await runQueries(keywords.slice(1).map((term) => ({ key: term, searchText: term, applied: baseFacets })));
+          const seen = new Set(res.out.map((job) => workdayDedupKey(job) ?? job.url));
+          for (const job of rest.out) {
+            const key = workdayDedupKey(job) ?? job.url;
+            if (!seen.has(key)) { seen.add(key); res.out.push(job); }
+          }
+          const merged = {
+            out: res.out,
+            truncated: res.truncated || rest.truncated,
+            fetchFailed: res.fetchFailed || rest.fetchFailed,
+            structural: res.structural || rest.structural,
+            knownStopped: res.knownStopped || rest.knownStopped,
+          };
+          const perTerm = { [keywords[0]]: res.perKey[keywords[0]] ?? 0, ...rest.perKey };
+          return addUnlocated(await mark(merged, { mode: 'keywords', terms: keywords.length, boardTotal, perTerm }),
+            keywords.map((term) => ({ key: term, searchText: term, applied: baseFacets })));
         }
         // Workday's search is full text and loose ("intern" also finds "internal" / "international"), so one
         // term can match most of the board. Each term's first page says how many pages it will cost; once the

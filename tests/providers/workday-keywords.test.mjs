@@ -262,18 +262,38 @@ const facetBoard = (facets = CVS_FACETS) => ({
   intern: { total: 3, n: 3, tag: 'kw' },
 });
 
-test('facet used when available: one query with every matching value, no keyword requests', async () => {
+test('facet used when available: one query with every matching value, plus the first term, merged', async () => {
+  // The first term rides along: 2026-12-04 validation found 23 intern postings on 14 facet-read boards
+  // (The Hartford, Graco, TTM, …) that carry "Intern" in the title but not the chosen job-type tag.
   const { ctx, calls } = makeCtx(facetBoard());
-  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 1000 }, ctx);
-  assert.ok(calls.every((c) => c.searchText === ''));
-  assert.deepEqual(calls.map((c) => [JSON.stringify(c.appliedFacets), c.offset]), [
-    ['{}', 0], ['{"workerSubType":["wst-int","wst-rx"]}', 0], ['{"workerSubType":["wst-int","wst-rx"]}', 20],
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 1000 }, ctx);
+  assert.deepEqual(calls.map((c) => [c.searchText, JSON.stringify(c.appliedFacets), c.offset]), [
+    ['', '{}', 0], ['', '{"workerSubType":["wst-int","wst-rx"]}', 0], ['', '{"workerSubType":["wst-int","wst-rx"]}', 20],
+    ['intern', '{}', 0],
   ]);
-  assert.equal(jobs.length, 25);
+  assert.equal(jobs.length, 28);
+  assert.deepEqual(jobs.slice(-3).map((j) => j.title), ['kw job 0', 'kw job 1', 'kw job 2']);
   assert.deepEqual(jobs.keywordSearch, {
-    mode: 'facet', terms: 0, boardTotal: 19060, perTerm: {},
+    mode: 'facet', terms: 1, boardTotal: 19060, perTerm: { intern: 3 },
     facet: { name: 'workerSubType', values: ['Intern (Seasonal) (Trainee)', 'Pharmacy Intern (Trainee)'] },
   });
+});
+
+test('facet mode: a posting tagged only in its title (first term) is kept; one tagged in both appears once', async () => {
+  const b = facetBoard();
+  b.intern = { total: 3, n: 3, tag: 'fac' }; // the same requisitions as facet rows 0..2
+  const { ctx } = makeCtx(b);
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 1000 }, ctx);
+  assert.equal(jobs.length, 25);
+});
+
+test('facet mode costs the facet query plus one term in the cheaper-whole-board math', async () => {
+  const facets = [{ facetParameter: 'workerSubType', descriptor: 'Worker Sub-Type', values: [{ id: 'int', descriptor: 'Intern', count: 2 }, { id: 'reg', descriptor: 'Regular', count: 58 }] }];
+  // 60 postings: 2 more pages ≤ facet + term (2 queries) → whole board.
+  const { ctx, calls } = makeCtx({ '': { total: 60, n: 60, facets } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'] }, ctx);
+  assert.equal(calls.length, 3);
+  assert.equal(jobs.length, 60);
 });
 
 test('facet query returning nothing → keyword fallback', async () => {
@@ -338,7 +358,7 @@ test('entry.facet_values honoured: custom word list picks jobFamilyGroup', async
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 1000, facet_values: ['devlpmt pgms'] }, ctx);
   assert.equal(jobs.keywordSearch.mode, 'facet');
   assert.deepEqual(jobs.keywordSearch.facet, { name: 'jobFamilyGroup', values: ['Internships and Devlpmt Pgms'] });
-  assert.equal(jobs.length, 7);
+  assert.equal(jobs.length, 7 + 3); // + the first term's rows
 });
 
 test('small board with a student facet still fetched whole', async () => {
