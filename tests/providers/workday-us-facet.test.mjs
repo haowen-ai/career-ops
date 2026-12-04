@@ -1,0 +1,258 @@
+// tests/providers/workday-us-facet.test.mjs — every query on a Workday board
+// that has a "United States" country value carries that country filter
+// (user ruling 2026-12-04: US + intern, no per-state filter).
+// No network — ctx.fetchJson is an in-memory stub keyed on the POST body.
+//
+// Run:  node --test tests/providers/workday-us-facet.test.mjs
+
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const mod = await import(pathToFileURL(join(ROOT, 'providers/workday.mjs')).href);
+const workday = mod.default;
+const { chooseUsCountryFacet, fullReadIsCheaper, workdayRequestStats } = mod;
+
+const ENTRY = { name: 'Acme', careers_url: 'https://acme.wd1.myworkdayjobs.com/acme' };
+const PAGE = 20;
+const SF_PARAM = 'CF_-_REC_-_LRV_-_Job_Posting_Anchor_-_Country_from_Job_Posting_Location_Extended';
+const US_ID = 'bc33aa3152ec42d4995f4791a106ed09';
+const US = `${SF_PARAM}=${US_ID}`;
+
+// Salesforce-shaped facets (live 2026-12-04): a custom country facet plus a job-type facet.
+const SF_FACETS = [
+  { facetParameter: 'workerSubType', descriptor: 'Job Type', values: [
+    { descriptor: 'Full time', id: 'ft', count: 1500 },
+    { descriptor: 'Intern', id: 'int1', count: 46 },
+  ] },
+  { facetParameter: SF_PARAM, descriptor: 'Country', values: [
+    { descriptor: 'Canada', id: 'ca1', count: 80 },
+    { descriptor: 'United States of America', id: US_ID, count: 576 },
+    { descriptor: 'India', id: 'in1', count: 400 },
+  ] },
+];
+
+// Baker Hughes-shaped facets: locationMainGroup → "Country" whose children are cities, and "State/Province".
+const BH_FACETS = [
+  { facetParameter: 'locationMainGroup', values: [
+    { facetParameter: 'locationHierarchy1', descriptor: 'Country', values: [
+      { descriptor: 'Houston', id: 'h1', count: 120 },
+      { descriptor: 'Florence', id: 'f1', count: 60 },
+    ] },
+    { facetParameter: 'locationHierarchy2', descriptor: 'State/Province', values: [
+      { descriptor: 'Texas', id: 'tx', count: 150 },
+    ] },
+  ] },
+];
+
+const postings = (tag, offset, n = 20) => Array.from({ length: n }, (_, i) => ({
+  title: `${tag} job ${offset + i}`,
+  externalPath: `/job/city/${tag}-${offset + i}_R${tag.toUpperCase()}${String(offset + i).padStart(4, '0')}`,
+  locationsText: 'San Francisco, CA',
+  postedOn: 'Posted Today',
+}));
+
+/** Stub CXS: `boards` maps `searchText|param=ids&…` (sorted) → { total, n, facets?, tag? }. */
+function makeCtx(boards) {
+  const calls = [];
+  const ctx = {
+    transport: 'http',
+    workdayGate: null,
+    fetchText: async () => { throw new Error('fetchText should not be called'); },
+    sleep: async () => {},
+    includeUndated: true,
+    fetchJson: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      calls.push(body);
+      const facetKey = Object.entries(body.appliedFacets || {}).map(([k, v]) => `${k}=${v}`).sort().join('&');
+      const key = facetKey ? `${body.searchText}|${facetKey}` : body.searchText;
+      const b = boards[key];
+      if (!b) throw new Error(`unexpected query ${key}`);
+      const remain = Math.max(0, Math.min(PAGE, b.n - body.offset));
+      const res = { facets: b.facets || [], jobPostings: postings(b.tag ?? (body.searchText || 'all'), body.offset, remain) };
+      if (b.total !== undefined) res.total = b.total;
+      return res;
+    },
+  };
+  return { ctx, calls };
+}
+const keyOf = (c) => {
+  const f = Object.entries(c.appliedFacets || {}).map(([k, v]) => `${k}=${v}`).sort().join('&');
+  return [f ? `${c.searchText}|${f}` : c.searchText, c.offset];
+};
+const quiet = async (fn) => {
+  const orig = console.error;
+  console.error = () => {};
+  try { return await fn(); } finally { console.error = orig; }
+};
+const savedEnv = process.env.CAREER_OPS_WORKDAY_US_FACET;
+afterEach(() => {
+  if (savedEnv === undefined) delete process.env.CAREER_OPS_WORKDAY_US_FACET;
+  else process.env.CAREER_OPS_WORKDAY_US_FACET = savedEnv;
+});
+
+test('chooseUsCountryFacet: finds the US value of a custom country facet, with its count', () => {
+  assert.deepEqual(chooseUsCountryFacet(SF_FACETS), {
+    facetParameter: SF_PARAM, id: US_ID, descriptor: 'United States of America', count: 576,
+  });
+});
+
+test('chooseUsCountryFacet: nested country values use their own facetParameter; USA / US / United States match', () => {
+  for (const name of ['United States', 'USA', 'US', 'united states of america']) {
+    const facets = [{ facetParameter: 'locationMainGroup', values: [
+      { facetParameter: 'locationCountry', descriptor: 'Country', values: [
+        { descriptor: 'Mexico', id: 'mx', count: 5 },
+        { descriptor: name, id: 'us', count: 50 },
+      ] },
+    ] }];
+    assert.deepEqual(chooseUsCountryFacet(facets), { facetParameter: 'locationCountry', id: 'us', descriptor: name, count: 50 });
+  }
+});
+
+test('chooseUsCountryFacet: none on boards with only cities/states, non-country facets, or no id', () => {
+  assert.equal(chooseUsCountryFacet(BH_FACETS), null);
+  assert.equal(chooseUsCountryFacet([]), null);
+  assert.equal(chooseUsCountryFacet(undefined), null);
+  // A "United States" location (one site) is not the country filter.
+  assert.equal(chooseUsCountryFacet([{ facetParameter: 'locations', descriptor: 'Locations', values: [
+    { descriptor: 'United States', id: 'loc-us', count: 3 },
+  ] }]), null);
+  // "United States Virgin Islands" / "US Remote" are not the US value.
+  assert.equal(chooseUsCountryFacet([{ facetParameter: 'locationCountry', descriptor: 'Country', values: [
+    { descriptor: 'United States Virgin Islands', id: 'vi', count: 1 },
+    { descriptor: 'US Remote', id: 'r', count: 9 },
+  ] }]), null);
+  assert.equal(chooseUsCountryFacet([{ facetParameter: 'locationCountry', values: [{ descriptor: 'United States' }] }]), null);
+  // A value with count 0 is not usable.
+  assert.equal(chooseUsCountryFacet([{ facetParameter: 'locationCountry', values: [{ descriptor: 'United States', id: 'u', count: 0 }] }]), null);
+});
+
+test('fullReadIsCheaper: without the page in hand the whole read costs every page', () => {
+  // 41 postings → 3 pages; with page 0 in hand 2 more ≤ 2 queries; without it 3 > 2.
+  assert.equal(fullReadIsCheaper(41, 2), true);
+  assert.equal(fullReadIsCheaper(41, 2, { pageInHand: false }), false);
+  assert.equal(fullReadIsCheaper(41, 3, { pageInHand: false }), true);
+  // An empty filtered board still costs one request.
+  assert.equal(fullReadIsCheaper(0, 1, { pageInHand: false }), true);
+});
+
+test('student facet query also carries the US filter; US count drives the board size', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [`|${US}&workerSubType=int1`]: { total: 30, n: 30, tag: 'usint' },
+  });
+  const before = workdayRequestStats().usFacetBoards;
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], [`|${US}&workerSubType=int1`, 0], [`|${US}&workerSubType=int1`, 20]]);
+  assert.equal(jobs.length, 30);
+  assert.equal(jobs.keywordSearch.mode, 'facet');
+  assert.equal(jobs.keywordSearch.boardTotal, 576);
+  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576 });
+  assert.equal(workdayRequestStats().usFacetBoards - before, 1);
+});
+
+test('keyword term queries carry the US filter', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [`intern|${US}`]: { total: 25, n: 25, tag: 'intern' },
+    [`student|${US}`]: { total: 3, n: 3, tag: 'student' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
+  // Both terms' first pages are read up front (the board is small enough to weigh a whole read), then paged.
+  assert.deepEqual(calls.map(keyOf), [['', 0], [`intern|${US}`, 0], [`student|${US}`, 0], [`intern|${US}`, 20]]);
+  assert.equal(jobs.length, 28);
+  assert.equal(jobs.keywordSearch.mode, 'keywords');
+  assert.equal(jobs.keywordSearch.boardTotal, 576);
+  assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576 });
+});
+
+test('small US slice → whole US board read (page 0 not reused), early terms prefetched with the filter', async () => {
+  const facets = [{ facetParameter: 'locationCountry', descriptor: 'Country', values: [
+    { descriptor: 'United States', id: 'us', count: 30 },
+    { descriptor: 'Germany', id: 'de', count: 900 },
+  ] }];
+  const { ctx, calls } = makeCtx({
+    '': { total: 930, n: 930, facets },
+    '|locationCountry=us': { total: 30, n: 30, tag: 'us' },
+  });
+  // 2 US pages ≤ 2 term queries → the US board is read whole.
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], ['|locationCountry=us', 0], ['|locationCountry=us', 20]]);
+  assert.equal(jobs.length, 30);
+  assert.deepEqual(jobs.usFacet, { name: 'locationCountry', value: 'United States', count: 30 });
+  assert.equal(jobs.collectionStatus ?? jobs.collection?.status ?? 'complete', 'complete');
+});
+
+test('broad term: prefetch uses the US filter and switches to the whole US board', async () => {
+  const facets = [{ facetParameter: 'locationCountry', descriptor: 'Country', values: [
+    { descriptor: 'United States', id: 'us', count: 100 },
+    { descriptor: 'Germany', id: 'de', count: 900 },
+  ] }];
+  const { ctx, calls } = makeCtx({
+    '': { total: 1000, n: 1000, facets },
+    'intern|locationCountry=us': { total: 100, n: 100, tag: 'intern' },
+    '|locationCountry=us': { total: 100, n: 100, tag: 'us' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'], keyword_min_total: 0, facet: false }, ctx);
+  // intern costs 4 more pages + 1 unprobed term ≥ 5 US pages → whole US board.
+  assert.deepEqual(calls.map(keyOf).slice(0, 2), [['', 0], ['intern|locationCountry=us', 0]]);
+  assert.ok(calls.slice(1).every((c) => c.appliedFacets.locationCountry?.[0] === 'us'));
+  assert.equal(calls.length, 2 + 5);
+  assert.equal(jobs.length, 100);
+  assert.equal(jobs.broadTerm, 'intern');
+});
+
+test('no US value (Baker Hughes shape) → requests exactly as before, no usFacet marker', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 3000, n: 3000, facets: BH_FACETS },
+    intern: { total: 25, n: 25, tag: 'intern' },
+  });
+  const before = workdayRequestStats().usFacetBoards;
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], ['intern', 0], ['intern', 20]]);
+  assert.equal(jobs.length, 25);
+  assert.equal(jobs.usFacet, undefined);
+  assert.equal(jobs.keywordSearch.usFacet, undefined);
+  assert.equal(workdayRequestStats().usFacetBoards - before, 0);
+});
+
+test('us_facet: false on the entry → no country filter', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    '|workerSubType=int1': { total: 5, n: 5, tag: 'int' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0, us_facet: false }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], ['|workerSubType=int1', 0]]);
+  assert.equal(jobs.usFacet, undefined);
+});
+
+test('CAREER_OPS_WORKDAY_US_FACET=off → no country filter anywhere', async () => {
+  process.env.CAREER_OPS_WORKDAY_US_FACET = 'off';
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    '|workerSubType=int1': { total: 5, n: 5, tag: 'int' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], ['|workerSubType=int1', 0]]);
+  assert.equal(jobs.usFacet, undefined);
+});
+
+test('student facet empty under the US filter → keyword fallback keeps the US filter', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 1546, n: 1546, facets: SF_FACETS },
+    [`|${US}&workerSubType=int1`]: { total: 0, n: 0 },
+    [`intern|${US}`]: { total: 2, n: 2, tag: 'intern' },
+  });
+  const jobs = await quiet(() => workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0 }, ctx));
+  assert.deepEqual(calls.map(keyOf), [['', 0], [`|${US}&workerSubType=int1`, 0], [`intern|${US}`, 0]]);
+  assert.equal(jobs.length, 2);
+});
+
+test('no keywords (full-board entry) → unchanged: no country filter', async () => {
+  const { ctx, calls } = makeCtx({ '': { total: 25, n: 25, facets: SF_FACETS } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: false }, ctx);
+  assert.deepEqual(calls.map(keyOf), [['', 0], ['', 20]]);
+  assert.equal(jobs.usFacet, undefined);
+});

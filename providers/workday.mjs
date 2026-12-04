@@ -52,7 +52,7 @@ const DETAIL_STATS_KEY = Symbol.for('career-ops.workday.detail-stats');
 /** Detail-request counters of this process, shared like the gate so a second module copy adds to the same ones. */
 function detailStats() {
   const store = /** @type {any} */ (globalThis);
-  store[DETAIL_STATS_KEY] ??= { detailRequests: 0, detailSkippedKnown: 0, detailSkippedNotWanted: 0 };
+  store[DETAIL_STATS_KEY] ??= { detailRequests: 0, detailSkippedKnown: 0, detailSkippedNotWanted: 0, usFacetBoards: 0, usFacetAbsent: 0 };
   return store[DETAIL_STATS_KEY];
 }
 
@@ -213,11 +213,57 @@ export function resolveKeywords(entry) {
  * @param {number | null} boardTotal
  * @param {number} filteredQueries
  */
-export function fullReadIsCheaper(boardTotal, filteredQueries) {
+export function fullReadIsCheaper(boardTotal, filteredQueries, { pageInHand = true } = {}) {
   if (!Number.isInteger(boardTotal) || boardTotal < 0 || boardTotal >= WORKDAY_OFFSET_CEILING) return false;
   if (!Number.isInteger(filteredQueries) || filteredQueries < 1) return false;
-  const remainingPages = Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1);
+  // Without the board's own page 0 in hand (a US-filtered board: the page read so far was unfiltered) the whole
+  // read costs every page, and at least one request even when it is empty.
+  const remainingPages = pageInHand
+    ? Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1)
+    : Math.max(1, Math.ceil(boardTotal / PAGE_SIZE));
   return remainingPages <= filteredQueries;
+}
+
+/**
+ * The board's "United States" country value, or null. User ruling 2026-12-04: read US postings only, by country,
+ * never by state. Walks every facet and nested group value (locationMainGroup → locationCountry), each nested
+ * value carrying its own facetParameter. Only a facet named like a country (parameter or descriptor) counts: a
+ * "United States" entry in a plain locations facet is one site, and filtering on it would drop the rest of the
+ * US. Boards without one (Baker Hughes' "Country" group holds cities) keep today's unfiltered reads.
+ * Returns { facetParameter, id, descriptor, count } (count null when the board reports none).
+ * @param {any} facets
+ */
+export function chooseUsCountryFacet(facets) {
+  let best = null;
+  const walk = (list) => {
+    for (const f of Array.isArray(list) ? list : []) {
+      if (!f || typeof f !== 'object' || !Array.isArray(f.values)) continue;
+      const isCountry = typeof f.facetParameter === 'string'
+        && [facetWords(f.facetParameter), facetWords(f.descriptor)].some((n) => COUNTRY_FACET_RE.test(n));
+      for (const v of f.values) {
+        if (!v || typeof v !== 'object') continue;
+        if (Array.isArray(v.values) && typeof v.facetParameter === 'string') { walk([v]); continue; }
+        if (!isCountry || typeof v.id !== 'string' || !v.id || typeof v.descriptor !== 'string') continue;
+        if (!US_COUNTRY_RE.test(v.descriptor.trim())) continue;
+        if (Number.isInteger(v.count) && v.count <= 0) continue;
+        const count = Number.isInteger(v.count) ? v.count : null;
+        if (best === null || (count ?? -1) > (best.count ?? -1)) {
+          best = { facetParameter: f.facetParameter, id: v.id, descriptor: v.descriptor, count };
+        }
+      }
+    }
+  };
+  walk(facets);
+  return best;
+}
+const US_COUNTRY_RE = /^(?:united states(?: of america)?|usa|us)$/i;
+const COUNTRY_FACET_RE = /\bcountr(?:y|ies)\b/;
+
+/** Off for one entry with `us_facet: false`, for every board with CAREER_OPS_WORKDAY_US_FACET=off. */
+function usFacetEnabled(entry) {
+  if (entry?.us_facet === false) return false;
+  const env = String(process.env.CAREER_OPS_WORKDAY_US_FACET ?? '').trim().toLowerCase();
+  return !['off', 'false', '0', 'no'].includes(env);
 }
 
 /**
@@ -1477,6 +1523,23 @@ export default {
       // A clamped total (2000 with bigger facet sums) understates the board.
       const facetTotal = trueTotalFromFacets(Array.isArray(firstPage?.facets) ? firstPage.facets : []);
       if (boardTotal !== null && facetTotal !== null && facetTotal > boardTotal) boardTotal = facetTotal;
+      // The board's US country value, when it has one: every query below carries it (CXS ANDs facet parameters),
+      // and the board is then the US slice, sized by that value's count. Page 0 in hand is unfiltered, so a whole
+      // read of the US slice starts again from its own page 0.
+      const us = usFacetEnabled(entry) ? chooseUsCountryFacet(firstPage?.facets) : null;
+      const baseFacets = us ? { [us.facetParameter]: [us.id] } : {};
+      if (us) boardTotal = us.count;
+      const usFacet = us ? { name: us.facetParameter, value: us.descriptor, count: us.count } : null;
+      const stats = detailStats();
+      if (us) {
+        stats.usFacetBoards++;
+        console.error(`ℹ️  workday: ${entry.name} US filter ${us.facetParameter}=${JSON.stringify(us.descriptor)} (${us.count ?? '?'} of ${firstPage?.total ?? '?'} jobs)`);
+      } else stats.usFacetAbsent++;
+      const wholeRead = async () => {
+        const full = await finishFull(await crawl('', us ? undefined : firstPage, baseFacets));
+        if (usFacet) full.usFacet = usFacet;
+        return full;
+      };
       // The site's own job-type tag first; keyword search only when no facet
       // value looks like a student tag, or the tag holds nothing.
       const facet = entry.facet !== false
@@ -1492,17 +1555,18 @@ export default {
       // more requests than the filtered read would: the whole board holds every
       // posting the facet or the terms would find (Workday throttles per IP).
       const filteredQueries = facet ? 1 : keywords.length;
-      const cheaperFull = boardFitsCap && entry.keyword_full_read_when_cheaper !== false && fullReadIsCheaper(boardTotal, filteredQueries);
+      const cheaperFull = boardFitsCap && entry.keyword_full_read_when_cheaper !== false
+        && fullReadIsCheaper(boardTotal, filteredQueries, { pageInHand: !us });
       if (!cheaperFull && (minTotal === null || boardTotal === null || boardTotal > minTotal)) {
         if (facet) {
           // CXS ORs the ids listed under one facetParameter, so one query
           // covers every matching value (verified live: CVS workerSubType
           // [56, 3929] → total 3985).
-          const applied = { [facet.facetParameter]: facet.values.map((v) => v.id) };
+          const applied = { ...baseFacets, [facet.facetParameter]: facet.values.map((v) => v.id) };
           const res = await runQueries([{ key: facet.facetParameter, searchText: '', applied }]);
           if (res.out.length > 0) {
             const descriptors = facet.values.map((v) => v.descriptor);
-            return mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } });
+            return mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } }, usFacet);
           }
           console.error(`⚠️  workday: ${entry.name} facet ${facet.facetParameter} returned nothing — falling back to keyword search`);
         }
@@ -1512,14 +1576,16 @@ export default {
         // holds every posting the terms would find, it is sorted newest first, and it can stop early.
         const prefetched = new Map();
         const fullRemaining = boardFitsCap && entry.keyword_full_read_when_cheaper !== false && Number.isInteger(boardTotal)
-          && boardTotal < WORKDAY_OFFSET_CEILING ? Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1) : null;
+          && boardTotal < WORKDAY_OFFSET_CEILING
+          ? (us ? Math.max(1, Math.ceil(boardTotal / PAGE_SIZE)) : Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1))
+          : null;
         if (fullRemaining !== null) {
           let termPagesLeft = 0;
           for (const [index, term] of keywords.entries()) {
             await sleep(INTER_PAGE_DELAY_MS, ctx);
             let first;
             try {
-              first = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}, term) }, RETRY_POLICY);
+              first = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, baseFacets, term) }, RETRY_POLICY);
             } catch {
               break; // runQueries asks again and reports the failure the usual way
             }
@@ -1529,16 +1595,16 @@ export default {
             termPagesLeft += Math.max(0, Math.ceil(termTotal / PAGE_SIZE) - 1);
             const unprobed = keywords.length - index - 1;
             if (termPagesLeft + unprobed >= fullRemaining) {
-              const full = await finishFull(await crawl('', firstPage));
+              const full = await wholeRead();
               full.broadTerm = term;
               return full;
             }
           }
         }
-        const res = await runQueries(keywords.map((term) => ({ key: term, searchText: term, applied: {}, prefetched: prefetched.get(term) })));
-        return mark(res, { mode: 'keywords', terms: keywords.length, boardTotal, perTerm: res.perKey });
+        const res = await runQueries(keywords.map((term) => ({ key: term, searchText: term, applied: baseFacets, prefetched: prefetched.get(term) })));
+        return mark(res, { mode: 'keywords', terms: keywords.length, boardTotal, perTerm: res.perKey }, usFacet);
       }
-      return finishFull(await crawl('', firstPage));
+      return wholeRead();
     }
     return finishFull(await crawl(''));
 
@@ -1587,9 +1653,10 @@ export default {
       return { out, perKey, truncated, fetchFailed, structural, knownStopped };
     }
 
-    async function mark({ out, truncated, fetchFailed, structural, knownStopped }, keywordSearch) {
+    async function mark({ out, truncated, fetchFailed, structural, knownStopped }, keywordSearch, usFacet = null) {
       await enrichPlaceholders(out);
-      out.keywordSearch = keywordSearch;
+      out.keywordSearch = usFacet ? { ...keywordSearch, usFacet } : keywordSearch;
+      if (usFacet) out.usFacet = usFacet;
       if (truncated) out.truncated = { reason: 'incomplete', fetched: out.length };
       if (fetchFailed) {
         out.workdayTruncated = structural ? WORKDAY_TRUNCATED_REASON.STRUCTURAL : WORKDAY_TRUNCATED_REASON.TRANSIENT;
