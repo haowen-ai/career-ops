@@ -10,7 +10,8 @@
 // - spaces requests evenly: at most `rpm` a minute across all tenants, never a burst;
 // - on a 429 from any tenant pauses ALL of them: cooldown = min(maxCooldownMs, max(Retry-After,
 //   baseCooldownMs * 2^(k-1))), k = 429 episodes in a row without a 2xx; each episode also halves the pace
-//   (down to rpm / 8) for the rest of the process;
+//   (down to rpm / 8); with `recoverAfterMs`, every such quiet stretch without a new episode doubles the pace
+//   back by one step, never above `rpm` (without it the slower pace holds for the rest of the process);
 // - after `breakerAfter` episodes in a row stops sending: every later request fails at once with a
 //   429-shaped error (status 429, retryAfter '0', code 'rate_gate_breaker_open') without touching the network.
 // Every wait re-checks the state when it wakes, so a request that was already waiting honours a cooldown, a
@@ -29,6 +30,7 @@ const DEFAULTS = Object.freeze({
   maxCooldownMs: 600_000,
   breakerAfter: 5,
   maxSlowdown: 8,
+  recoverAfterMs: null,
 });
 
 /**
@@ -52,11 +54,12 @@ export function resolveRpm(raw, fallback, name) {
 
 /**
  * @param {{ rpm: number, label?: string, now?: () => number, baseCooldownMs?: number, maxCooldownMs?: number,
- *   breakerAfter?: number, maxSlowdown?: number }} options
+ *   breakerAfter?: number, maxSlowdown?: number, recoverAfterMs?: number | null }} options
  */
 export function createRateGate(options) {
   const { rpm, label = 'rate gate', now = Date.now } = options;
-  const { baseCooldownMs, maxCooldownMs, breakerAfter, maxSlowdown } = { ...DEFAULTS, ...options };
+  const { baseCooldownMs, maxCooldownMs, breakerAfter, maxSlowdown, recoverAfterMs } = { ...DEFAULTS, ...options };
+  const recoverMs = Number.isFinite(recoverAfterMs) && recoverAfterMs > 0 ? recoverAfterMs : null;
   if (!(Number.isFinite(rpm) && rpm > 0)) throw new Error(`${label}: rpm must be a positive number`);
   const baseIntervalMs = 60_000 / rpm;
   const state = {
@@ -68,6 +71,8 @@ export function createRateGate(options) {
     breakerOpen: false,
     dispatched: 0,
     rateLimited: 0,
+    slowedAt: -Infinity,
+    recovered: 0,
   };
 
   const breakerError = () => Object.assign(
@@ -105,6 +110,7 @@ export function createRateGate(options) {
       state.consecutive429 += 1;
       state.cooldownStartedAt = t;
       state.intervalMs = Math.min(state.intervalMs * 2, baseIntervalMs * maxSlowdown);
+      state.slowedAt = t;
       if (state.consecutive429 >= breakerAfter) {
         state.breakerOpen = true;
         console.error(`⚠️  ${label}: ${state.consecutive429} consecutive 429 episodes; no more requests this run`);
@@ -121,6 +127,16 @@ export function createRateGate(options) {
 
   function onSuccess() {
     state.consecutive429 = 0;
+    // One step back toward `rpm` per quiet stretch: a 429 caused by someone else's burst (a browser, a review
+    // fetch) must not hold the whole run at rpm / 8 for hours. A new 429 halves it again as before.
+    if (recoverMs !== null && state.intervalMs > baseIntervalMs) {
+      const t = now();
+      if (t - Math.max(state.slowedAt, state.cooldownUntil) >= recoverMs) {
+        state.intervalMs = Math.max(baseIntervalMs, state.intervalMs / 2);
+        state.slowedAt = t;
+        state.recovered += 1;
+      }
+    }
   }
 
   /**

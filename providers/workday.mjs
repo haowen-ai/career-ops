@@ -13,6 +13,7 @@
 
 import { BROWSER_LIKE_USER_AGENT, fetchJsonWithRetry, sleep } from './_http.mjs';
 import { BREAKER_OPEN_CODE, createRateGate, resolveRpm } from './_rate-gate.mjs';
+import { createEarlyStop, markCollection } from './_early-stop.mjs';
 
 // Why one paginated pass (the unfaceted root crawl, or one facet-split slice)
 // stopped. COMPLETE covers both "ran out of pages" and "hit the offset
@@ -23,6 +24,9 @@ const STOP_REASON = {
   NO_DATE_SKIP: 'no-date-skip',
   FETCH_ERROR: 'fetch-error',
   CAP: 'cap',
+  // An incremental caller's bound (ctx.earlyStopBeforeMs + ctx.isKnownListing, providers/_early-stop.mjs): a page of
+  // listings the caller already has, all older than its last complete read, in a list whose dates never went up.
+  KNOWN_STOP: 'known-stop',
 };
 
 // jobs.workdayTruncated: whether the board is worth a second attempt.
@@ -66,6 +70,7 @@ export function workdayRequestStats() {
     finalRpm: gate ? gate.currentRpm() : null,
     requests: gate?.state.dispatched ?? null,
     rateLimited: gate?.state.rateLimited ?? null,
+    paceRecovered: gate?.state.recovered ?? null,
     breakerOpen: gate?.state.breakerOpen ?? false,
     ...detailStats(),
   };
@@ -85,9 +90,23 @@ export function workdayGateFor(ctx) {
   const store = /** @type {any} */ (globalThis);
   if (!(SHARED_GATE_KEY in store)) {
     const rpm = resolveRpm(process.env.CAREER_OPS_WORKDAY_RPM, DEFAULT_WORKDAY_RPM, 'CAREER_OPS_WORKDAY_RPM');
-    store[SHARED_GATE_KEY] = rpm === null ? null : createRateGate({ rpm, label: 'workday' });
+    store[SHARED_GATE_KEY] = rpm === null ? null : createRateGate({ rpm, label: 'workday', recoverAfterMs: workdayRecoverAfterMs() });
   }
   return store[SHARED_GATE_KEY];
+}
+
+// After a 429 halves the shared pace, each quiet stretch this long (no new 429) doubles it back one step, never
+// above CAREER_OPS_WORKDAY_RPM. CAREER_OPS_WORKDAY_RECOVER_MS sets the stretch in ms; "off" keeps the old
+// behaviour (the slower pace holds for the rest of the run).
+const DEFAULT_WORKDAY_RECOVER_MS = 600_000;
+export function workdayRecoverAfterMs(raw = process.env.CAREER_OPS_WORKDAY_RECOVER_MS) {
+  if (raw === undefined || String(raw).trim() === '') return DEFAULT_WORKDAY_RECOVER_MS;
+  const text = String(raw).trim().toLowerCase();
+  if (text === 'off') return null;
+  const value = Number(text);
+  if (Number.isFinite(value) && value > 0) return value;
+  console.error(`⚠️  CAREER_OPS_WORKDAY_RECOVER_MS=${JSON.stringify(raw)} is not a positive number or "off"; using ${DEFAULT_WORKDAY_RECOVER_MS} ms`);
+  return DEFAULT_WORKDAY_RECOVER_MS;
 }
 
 const PAGE_SIZE = 20;
@@ -183,6 +202,22 @@ export function resolveKeywords(entry) {
     out.push(term);
   }
   return out;
+}
+
+/**
+ * True when reading the rest of a board after page 0 costs no more requests
+ * than the filtered read (`filteredQueries` queries of at least one page each:
+ * 1 for a student facet, one per keyword term). The whole board then holds
+ * every posting the filtered read would find, for fewer or as many requests.
+ * Unknown total or a board at the offset clamp → false.
+ * @param {number | null} boardTotal
+ * @param {number} filteredQueries
+ */
+export function fullReadIsCheaper(boardTotal, filteredQueries) {
+  if (!Number.isInteger(boardTotal) || boardTotal < 0 || boardTotal >= WORKDAY_OFFSET_CEILING) return false;
+  if (!Number.isInteger(filteredQueries) || filteredQueries < 1) return false;
+  const remainingPages = Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1);
+  return remainingPages <= filteredQueries;
 }
 
 /** `entry.keyword_min_total` when it is a positive integer, else null (= always search). */
@@ -1148,6 +1183,10 @@ export default {
       // does nothing for a tenant that died on a rate limit rather than hit the cap.
       let stopReason = STOP_REASON.COMPLETE;
       if (pageIsPastWindow(jobs, sinceMs)) stopReason = STOP_REASON.EARLY_STOP;
+      // Each query is its own stream: its order is checked, never assumed, so a keyword query (Workday sorts
+      // those by relevance) never stops here, while the whole board and a facet slice (newest first) can.
+      const knownStop = ctxCap === Infinity ? createEarlyStop(ctx) : null;
+      if (stopReason === STOP_REASON.COMPLETE && knownStop?.page(jobs)) stopReason = STOP_REASON.KNOWN_STOP;
       // Some tenants' CXS responses never include postedOn at all (e.g.
       // adventhealth, on every page). Early-stop can't apply then — there's
       // no dated posting to recognize as "past the window".
@@ -1201,6 +1240,7 @@ export default {
           lastRawCount = Array.isArray(json?.jobPostings) ? json.jobPostings.length : 0;
           if (total === null && lastRawCount < PAGE_SIZE) break; // short page → last page reached
           if (pageIsPastWindow(pageJobs, sinceMs)) { stopReason = STOP_REASON.EARLY_STOP; break; }
+          if (knownStop?.page(pageJobs)) { stopReason = STOP_REASON.KNOWN_STOP; break; }
         }
         // A cap stop needs a full last page and the entry's own cap, not a
         // probe's ctx.maxPages (verify-portals/discover-ats probe with 1).
@@ -1376,27 +1416,60 @@ export default {
       // A clamped total (2000 with bigger facet sums) understates the board.
       const facetTotal = trueTotalFromFacets(Array.isArray(firstPage?.facets) ? firstPage.facets : []);
       if (boardTotal !== null && facetTotal !== null && facetTotal > boardTotal) boardTotal = facetTotal;
+      // The site's own job-type tag first; keyword search only when no facet
+      // value looks like a student tag, or the tag holds nothing.
+      const facet = entry.facet !== false
+        ? chooseStudentFacet(firstPage?.facets, buildFacetValuesMatcher(resolveFacetValues(entry)))
+        : null;
       // Unknown total counts as big. Small board → the full fetch below, from
-      // the page already in hand.
-      if (minTotal === null || boardTotal === null || boardTotal > minTotal) {
-        // The site's own job-type tag first; keyword search only when no facet
-        // value looks like a student tag, or the tag holds nothing.
-        if (entry.facet !== false) {
-          const facet = chooseStudentFacet(firstPage?.facets, buildFacetValuesMatcher(resolveFacetValues(entry)));
-          if (facet) {
-            // CXS ORs the ids listed under one facetParameter, so one query
-            // covers every matching value (verified live: CVS workerSubType
-            // [56, 3929] → total 3985).
-            const applied = { [facet.facetParameter]: facet.values.map((v) => v.id) };
-            const res = await runQueries([{ key: facet.facetParameter, searchText: '', applied }]);
-            if (res.out.length > 0) {
-              const descriptors = facet.values.map((v) => v.descriptor);
-              return mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } });
+      // the page already in hand. So does a board whose remaining pages cost no
+      // more requests than the filtered read would: the whole board holds every
+      // posting the facet or the terms would find (Workday throttles per IP).
+      const filteredQueries = facet ? 1 : keywords.length;
+      const cheaperFull = entry.keyword_full_read_when_cheaper !== false && fullReadIsCheaper(boardTotal, filteredQueries);
+      if (!cheaperFull && (minTotal === null || boardTotal === null || boardTotal > minTotal)) {
+        if (facet) {
+          // CXS ORs the ids listed under one facetParameter, so one query
+          // covers every matching value (verified live: CVS workerSubType
+          // [56, 3929] → total 3985).
+          const applied = { [facet.facetParameter]: facet.values.map((v) => v.id) };
+          const res = await runQueries([{ key: facet.facetParameter, searchText: '', applied }]);
+          if (res.out.length > 0) {
+            const descriptors = facet.values.map((v) => v.descriptor);
+            return mark(res, { mode: 'facet', terms: 0, boardTotal, perTerm: {}, facet: { name: facet.facetParameter, values: descriptors } });
+          }
+          console.error(`⚠️  workday: ${entry.name} facet ${facet.facetParameter} returned nothing — falling back to keyword search`);
+        }
+        // Workday's search is full text and loose ("intern" also finds "internal" / "international"), so one
+        // term can match most of the board. Each term's first page says how many pages it will cost; once the
+        // terms still to read would cost at least the rest of the board, the board is read whole instead: it
+        // holds every posting the terms would find, it is sorted newest first, and it can stop early.
+        const prefetched = new Map();
+        const fullRemaining = entry.keyword_full_read_when_cheaper !== false && Number.isInteger(boardTotal)
+          && boardTotal < WORKDAY_OFFSET_CEILING ? Math.max(0, Math.ceil(boardTotal / PAGE_SIZE) - 1) : null;
+        if (fullRemaining !== null) {
+          let termPagesLeft = 0;
+          for (const [index, term] of keywords.entries()) {
+            await sleep(INTER_PAGE_DELAY_MS, ctx);
+            let first;
+            try {
+              first = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}, term) }, RETRY_POLICY);
+            } catch {
+              break; // runQueries asks again and reports the failure the usual way
             }
-            console.error(`⚠️  workday: ${entry.name} facet ${facet.facetParameter} returned nothing — falling back to keyword search`);
+            prefetched.set(term, first);
+            const termTotal = typeof first?.total === 'number' ? first.total : null;
+            if (termTotal === null) break;
+            termPagesLeft += Math.max(0, Math.ceil(termTotal / PAGE_SIZE) - 1);
+            const unprobed = keywords.length - index - 1;
+            if (termPagesLeft + unprobed >= fullRemaining) {
+              const full = await finishFull(await crawl('', firstPage));
+              full.broadTerm = term;
+              return full;
+            }
           }
         }
-        const res = await runQueries(keywords.map((term) => ({ key: term, searchText: term, applied: {} })));
+        const res = await runQueries(keywords.map((term) => ({ key: term, searchText: term, applied: {}, prefetched: prefetched.get(term) })));
         return mark(res, { mode: 'keywords', terms: keywords.length, boardTotal, perTerm: res.perKey });
       }
       return finishFull(await crawl('', firstPage));
@@ -1415,12 +1488,13 @@ export default {
       let truncated = false;
       let fetchFailed = false;
       let structural = false;
+      let knownStopped = false;
       for (const item of items) {
         const what = `${item.searchText ? 'keyword' : 'facet'} ${JSON.stringify(item.key)}`;
         await sleep(INTER_PAGE_DELAY_MS, ctx);
         let res;
         try {
-          res = await crawl(item.searchText, undefined, item.applied);
+          res = await crawl(item.searchText, item.prefetched, item.applied);
         } catch (err) {
           const attempts = err.attempts ?? RETRY_POLICY.retries + 1;
           console.error(`⚠️  workday: ${entry.name} ${what} failed on its first page after ${attempts} attempts: ${err.message}`);
@@ -1436,6 +1510,7 @@ export default {
         }
         if (sr === STOP_REASON.FETCH_ERROR || res.splitIncomplete || res.budgetExhausted) fetchFailed = true;
         if (res.splitStructural || res.budgetExhausted) structural = true;
+        if (sr === STOP_REASON.KNOWN_STOP) knownStopped = true;
         for (const job of res.jobs) {
           const key = workdayDedupKey(job) ?? job.url;
           if (seen.has(key)) continue;
@@ -1443,16 +1518,19 @@ export default {
           out.push(job);
         }
       }
-      return { out, perKey, truncated, fetchFailed, structural };
+      return { out, perKey, truncated, fetchFailed, structural, knownStopped };
     }
 
-    async function mark({ out, truncated, fetchFailed, structural }, keywordSearch) {
+    async function mark({ out, truncated, fetchFailed, structural, knownStopped }, keywordSearch) {
       await enrichPlaceholders(out);
       out.keywordSearch = keywordSearch;
       if (truncated) out.truncated = { reason: 'incomplete', fetched: out.length };
       if (fetchFailed) {
         out.workdayTruncated = structural ? WORKDAY_TRUNCATED_REASON.STRUCTURAL : WORKDAY_TRUNCATED_REASON.TRANSIENT;
       }
+      // Only a clean read is reported, so an incremental caller moves its watermark only then; any cut-short
+      // read keeps the signals above and no collection status.
+      if (!truncated && !fetchFailed) markCollection(out, knownStopped ? 'early_stopped' : 'complete');
       return out;
     }
 
@@ -1537,6 +1615,12 @@ export default {
         jobs.workdayTruncated = (splitStructural || budgetExhausted)
           ? WORKDAY_TRUNCATED_REASON.STRUCTURAL
           : WORKDAY_TRUNCATED_REASON.TRANSIENT;
+      }
+      // A clean read for an incremental caller (see mark()): the whole board, or the newest part of it down to
+      // a page of known listings older than the caller's last complete read.
+      if (!splitIncomplete && !budgetExhausted && ctxCap === Infinity) {
+        if (stopReason === STOP_REASON.KNOWN_STOP) markCollection(jobs, 'early_stopped');
+        else if (stopReason === STOP_REASON.COMPLETE) markCollection(jobs, 'complete');
       }
 
       return jobs;

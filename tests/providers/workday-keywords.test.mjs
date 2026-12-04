@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const mod = await import(pathToFileURL(join(ROOT, 'providers/workday.mjs')).href);
 const workday = mod.default;
-const { resolveKeywords, chooseStudentFacet, resolveFacetValues, buildFacetValuesMatcher } = mod;
+const { resolveKeywords, chooseStudentFacet, resolveFacetValues, buildFacetValuesMatcher, fullReadIsCheaper } = mod;
 
 const ENTRY = { name: 'Acme', careers_url: 'https://acme.wd1.myworkdayjobs.com/acme' };
 
@@ -151,7 +151,7 @@ test('unknown board total with keywords → keyword search', async () => {
 
 test('keywords without keyword_min_total → keyword search unconditionally', async () => {
   const { ctx, calls } = makeCtx({ '': { total: 3, n: 3 }, intern: { total: 1, n: 1 } });
-  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'] }, ctx);
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_full_read_when_cheaper: false }, ctx);
   assert.deepEqual(calls.map((c) => c.searchText), ['', 'intern']);
   assert.equal(jobs.length, 1);
   assert.equal(jobs.keywordSearch.boardTotal, 3);
@@ -348,4 +348,129 @@ test('small board with a student facet still fetched whole', async () => {
   assert.equal(jobs.length, 30);
   assert.ok(calls.every((c) => Object.keys(c.appliedFacets).length === 0 && c.searchText === ''));
   assert.equal(jobs.keywordSearch, undefined);
+});
+
+// ── whole board when it costs no more requests than the filtered read ──
+
+test('fullReadIsCheaper: remaining pages after page 0 vs filtered queries', () => {
+  assert.equal(fullReadIsCheaper(0, 1), true);
+  assert.equal(fullReadIsCheaper(20, 1), true); // page 0 holds it all
+  assert.equal(fullReadIsCheaper(40, 1), true); // one more page = one facet query
+  assert.equal(fullReadIsCheaper(41, 1), false);
+  assert.equal(fullReadIsCheaper(140, 6), true); // six more pages = six terms
+  assert.equal(fullReadIsCheaper(141, 6), false);
+  assert.equal(fullReadIsCheaper(null, 6), false); // unknown total
+  assert.equal(fullReadIsCheaper(2000, 500), false); // offset clamp: never trust as small
+  assert.equal(fullReadIsCheaper(10, 0), false);
+});
+
+test('board within the six-term cost → whole board read from page 0, no term queries', async () => {
+  const { ctx, calls } = makeCtx({ '': { total: 140, n: 140 } });
+  const terms = ['intern', 'internship', 'student', 'summer analyst', 'summer associate', 'early career'];
+  const jobs = await workday.fetch({ ...ENTRY, keywords: terms }, ctx);
+  assert.equal(jobs.length, 140);
+  assert.deepEqual(calls.map((c) => c.searchText), ['', '', '', '', '', '', '']);
+  assert.equal(jobs.keywordSearch, undefined);
+});
+
+test('board one posting past the six-term cost → term queries', async () => {
+  const terms = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const boards = { '': { total: 141, n: 141 } };
+  for (const t of terms) boards[t] = { total: 1, n: 1, tag: t };
+  const { ctx, calls } = makeCtx(boards);
+  const jobs = await workday.fetch({ ...ENTRY, keywords: terms }, ctx);
+  assert.deepEqual(calls.map((c) => c.searchText), ['', ...terms]);
+  assert.equal(jobs.keywordSearch.mode, 'keywords');
+});
+
+test('one page of postings with a student facet → page 0 is the whole board, nothing else sent', async () => {
+  const facets = [{ facetParameter: 'workerSubType', descriptor: 'Worker Sub-Type', values: [{ id: 'int', descriptor: 'Intern', count: 2 }, { id: 'reg', descriptor: 'Regular', count: 13 }] }];
+  const { ctx, calls } = makeCtx({ '': { total: 15, n: 15, facets } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'] }, ctx);
+  assert.equal(calls.length, 1);
+  assert.equal(jobs.length, 15);
+});
+
+test('keyword_full_read_when_cheaper: false keeps the filtered read on a small board', async () => {
+  const { ctx, calls } = makeCtx({ '': { total: 15, n: 15 }, intern: { total: 1, n: 1 } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_full_read_when_cheaper: false }, ctx);
+  assert.deepEqual(calls.map((c) => c.searchText), ['', 'intern']);
+  assert.equal(jobs.keywordSearch.mode, 'keywords');
+});
+
+// ── a term that matches most of the board → the board is read whole ──
+
+test('a term whose pages cost the rest of the board → whole board read instead, terms after it not sent', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 600, n: 600 },
+    intern: { total: 590, n: 590, tag: 'intern' }, // "intern" also matches "internal" / "international"
+    student: { total: 5, n: 5, tag: 'student' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'] }, ctx);
+  const sent = calls.map((c) => [c.searchText, c.offset]);
+  assert.deepEqual(sent.slice(0, 3), [['', 0], ['intern', 0], ['', 20]]);
+  assert.equal(sent.length, 1 + 1 + 29);
+  assert.ok(!sent.some(([text]) => text === 'student'));
+  assert.equal(jobs.length, 600);
+  assert.equal(jobs.keywordSearch, undefined);
+  assert.equal(jobs.broadTerm, 'intern');
+  assert.equal(jobs.boardTotal, 600);
+  assert.equal(jobs.collection.status, 'complete');
+});
+
+test('narrow terms: each first page is read once and reused, then the terms are paged', async () => {
+  const { ctx, calls } = makeCtx({
+    '': { total: 600, n: 600 },
+    internship: { total: 30, n: 30, tag: 'internship' },
+    student: { total: 5, n: 5, tag: 'student' },
+  });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['internship', 'student'] }, ctx);
+  assert.deepEqual(calls.map((c) => [c.searchText, c.offset]), [['', 0], ['internship', 0], ['student', 0], ['internship', 20]]);
+  assert.equal(jobs.length, 35);
+  assert.equal(jobs.keywordSearch.mode, 'keywords');
+  assert.equal(jobs.collection.status, 'complete');
+});
+
+// ── incremental early stop (ctx.earlyStopBeforeMs + ctx.isKnownListing) ──
+
+const dated = (days) => (tag, offset, n) => Array.from({ length: n }, (_, i) => {
+  const k = offset + i;
+  const age = days(k);
+  return { title: `${tag} job ${k}`, externalPath: `/job/city/${tag}-${k}_R${tag.toUpperCase()}${String(k).padStart(4, '0')}`,
+    postedOn: age === 0 ? 'Posted Today' : `Posted ${age} Days Ago` };
+});
+
+test('whole board newest first: stops at a page of known listings older than the bound', async () => {
+  // Rows 0-29 are new (today); from row 30 on each row is one day older per 10 rows, all already known.
+  const make = dated((k) => (k < 30 ? 0 : Math.floor(k / 10)));
+  const { ctx, calls } = makeCtx({ '': { total: 400, n: 400, make } });
+  const known = (job) => Number(/(\d+)$/.exec(job.title)[1]) >= 30;
+  const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
+  // Page 2 (rows 40-59) is all known but its tail is 5 days old → stop there.
+  assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40]);
+  assert.equal(jobs.length, 60);
+  assert.equal(jobs.collection.status, 'early_stopped');
+  assert.equal(jobs.boardTotal, undefined);
+});
+
+test('early stop never fires on a list whose dates go up (a keyword query sorted by relevance)', async () => {
+  const make = dated((k) => (k % 2 ? 9 : 1));
+  const { ctx, calls } = makeCtx({ '': { total: 3000, n: 3000 }, intern: { total: 100, n: 100, make, tag: 'intern' } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...ctx, isKnownListing: () => true, earlyStopBeforeMs: Date.now() });
+  assert.equal(calls.filter((c) => c.searchText === 'intern').length, 5);
+  assert.equal(jobs.collection.status, 'complete');
+});
+
+test('without the incremental bound nothing stops early and the read is complete', async () => {
+  const make = dated(() => 40);
+  const { ctx, calls } = makeCtx({ '': { total: 100, n: 100, make } });
+  const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: () => true });
+  assert.equal(calls.length, 5);
+  assert.equal(jobs.collection.status, 'complete');
+});
+
+test('a cut-short read carries no collection status (no watermark move)', async () => {
+  const { ctx } = makeCtx({ '': { total: 5000, n: 5000 }, intern: { total: 100, n: 100 } });
+  const jobs = await quiet(() => workday.fetch({ ...ENTRY, max_pages: 2, keywords: ['intern'] }, ctx));
+  assert.equal(jobs.collection, undefined);
 });

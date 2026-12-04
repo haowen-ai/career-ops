@@ -226,3 +226,40 @@ test('a first page refused by an open breaker throws (the bridge reports error),
   assert.equal(result.reason.status, 429);
   assert.equal(sent, 0);
 });
+
+test('recoverAfterMs: a quiet stretch after a 429 doubles the pace back one step, never above rpm', async () => {
+  let t = 0;
+  const gate = createRateGate({ rpm: 120, now: () => t, label: 'workday', recoverAfterMs: 600_000 });
+  gate.on429(1, null); // episode 1: pace 60/min, cooldown 60 s
+  t = 10; gate.on429(20, null); // a later request in the same episode window? dispatched after start → episode 2
+  assert.equal(gate.state.intervalMs, 2000);
+  gate.onSuccess();
+  t = 300_000; gate.onSuccess(); // not quiet long enough (cooldown ended at ~120 s)
+  assert.equal(gate.state.intervalMs, 2000);
+  t = 120_010 + 600_000; gate.onSuccess();
+  assert.equal(gate.state.intervalMs, 1000);
+  t += 1; gate.onSuccess(); // the next step needs another full stretch
+  assert.equal(gate.state.intervalMs, 1000);
+  t += 600_000; gate.onSuccess();
+  assert.equal(gate.state.intervalMs, 500);
+  t += 600_000; gate.onSuccess();
+  assert.equal(gate.state.intervalMs, 500, 'never faster than rpm');
+  assert.equal(gate.state.recovered, 2);
+});
+
+test('without recoverAfterMs the slower pace holds (old behaviour)', () => {
+  let t = 0;
+  const gate = createRateGate({ rpm: 120, now: () => t, label: 'workday' });
+  gate.on429(1, null);
+  t = 10 * 3_600_000; gate.onSuccess();
+  assert.equal(gate.state.intervalMs, 1000);
+});
+
+test('workdayRecoverAfterMs: default 10 min, "off" → null, junk → default', async () => {
+  const { workdayRecoverAfterMs } = await import('../../providers/workday.mjs');
+  assert.equal(workdayRecoverAfterMs(undefined), 600_000);
+  assert.equal(workdayRecoverAfterMs('off'), null);
+  assert.equal(workdayRecoverAfterMs('120000'), 120_000);
+  const orig = console.error; console.error = () => {};
+  try { assert.equal(workdayRecoverAfterMs('soon'), 600_000); } finally { console.error = orig; }
+});
