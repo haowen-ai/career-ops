@@ -236,6 +236,9 @@ async function fetchInContext(url, { timeoutMs = resolveDefaultTimeoutMs(process
       err.status = res.status;
       err.body = responseText;
       err.retryAfter = res.headers.get('retry-after');
+      // Cloudflare marks a bot challenge (vs a rate limit) with this header; the Workday rate gate retries a
+      // challenged request alone instead of pausing every tenant (_rate-gate.mjs).
+      err.cfMitigated = res.headers.get('cf-mitigated');
       // Only ever populated under redirect:'manual', where the 3xx arrives as a
       // non-ok response instead of being followed or thrown. Attached so a
       // caller can tell WHICH redirect it hit without gaining the ability to

@@ -17,6 +17,14 @@
 // Every wait re-checks the state when it wakes, so a request that was already waiting honours a cooldown, a
 // slower pace or an open breaker that appeared while it slept. Waits are abortable.
 //
+// - a Cloudflare challenge (a 429 marked `cf-mitigated: challenge`, err.cfMitigated) is not throttling: Workday's CDN
+//   challenges the first request to a tenant (2026-12-04: 14 of 16 fresh tenants, 200 on a second try ~5 s later;
+//   a tenant already contacted answered 20/20). Only that request is retried, after `challengeDelayMs`, up to
+//   `challengeRetries` times, each retry taking its turn in the shared pace; nothing pauses and the pace stays.
+//   A challenge that outlasts its retries fails that request. It becomes a normal 429 episode (pause + slower
+//   pace) when the same tenant runs out of retries again, or `widespreadTenants` distinct tenants do, within
+//   `widespreadWindowMs`.
+//
 // The gate only delays requests or fails them the way the server would have; how a provider reports a list
 // that was cut short (partial / error) is unchanged.
 
@@ -31,7 +39,28 @@ const DEFAULTS = Object.freeze({
   breakerAfter: 5,
   maxSlowdown: 8,
   recoverAfterMs: null,
+  challengeRetries: 3,
+  challengeDelayMs: 5_500,
+  widespreadTenants: 5,
+  widespreadWindowMs: 120_000,
 });
+
+/** A Cloudflare bot challenge rather than a rate limit. */
+export function isChallenge429(err) {
+  const e = /** @type {any} */ (err);
+  return e?.status === 429 && e?.code !== BREAKER_OPEN_CODE && String(e?.cfMitigated ?? '').trim().toLowerCase() === 'challenge';
+}
+
+/** The tenant a request belongs to: host plus the CXS / recruiting tenant segment (myworkdaysite.com shares hosts). */
+function tenantOf(url) {
+  try {
+    const u = new URL(String(url));
+    const m = u.pathname.match(/\/(?:wday\/cxs|recruiting)\/([^/]+)/);
+    return m ? `${u.host}/${m[1]}` : u.host;
+  } catch {
+    return String(url);
+  }
+}
 
 /**
  * Requests-per-minute from an env value: a positive number, 'off' (no gate), or unset (the fallback).
@@ -58,7 +87,8 @@ export function resolveRpm(raw, fallback, name) {
  */
 export function createRateGate(options) {
   const { rpm, label = 'rate gate', now = Date.now } = options;
-  const { baseCooldownMs, maxCooldownMs, breakerAfter, maxSlowdown, recoverAfterMs } = { ...DEFAULTS, ...options };
+  const { baseCooldownMs, maxCooldownMs, breakerAfter, maxSlowdown, recoverAfterMs, challengeRetries, challengeDelayMs,
+    widespreadTenants, widespreadWindowMs } = { ...DEFAULTS, ...options };
   const recoverMs = Number.isFinite(recoverAfterMs) && recoverAfterMs > 0 ? recoverAfterMs : null;
   if (!(Number.isFinite(rpm) && rpm > 0)) throw new Error(`${label}: rpm must be a positive number`);
   const baseIntervalMs = 60_000 / rpm;
@@ -73,7 +103,12 @@ export function createRateGate(options) {
     rateLimited: 0,
     slowedAt: -Infinity,
     recovered: 0,
+    challengeRetries: 0,
+    challengeRecovered: 0,
+    globalBackoffs: 0,
   };
+  /** Tenant → times it ran out of challenge retries (pruned to the window). */
+  const exhausted = new Map();
 
   const breakerError = () => Object.assign(
     new Error(`${label}: rate-limit breaker open after ${state.consecutive429} consecutive 429 episodes; request not sent`),
@@ -107,6 +142,7 @@ export function createRateGate(options) {
     const retryAfterMs = parseRetryAfterMs(typeof retryAfter === 'string' ? retryAfter : null);
     // Requests already in flight when an episode began are part of that episode, not new ones.
     if (dispatchedAt > state.cooldownStartedAt) {
+      state.globalBackoffs += 1;
       state.consecutive429 += 1;
       state.cooldownStartedAt = t;
       state.intervalMs = Math.min(state.intervalMs * 2, baseIntervalMs * maxSlowdown);
@@ -123,6 +159,23 @@ export function createRateGate(options) {
     } else if (retryAfterMs !== null) {
       state.cooldownUntil = Math.max(state.cooldownUntil, t + Math.min(maxCooldownMs, retryAfterMs));
     }
+  }
+
+  /**
+   * A tenant ran out of challenge retries. True when that now counts as throttling: the same tenant did so before,
+   * or enough distinct tenants did, within the window.
+   * @param {string} tenant
+   */
+  function challengeExhausted(tenant) {
+    const t = now();
+    for (const [key, times] of exhausted) {
+      const kept = times.filter((at) => t - at < widespreadWindowMs);
+      if (kept.length) exhausted.set(key, kept); else exhausted.delete(key);
+    }
+    const mine = exhausted.get(tenant) ?? [];
+    const repeat = mine.length > 0;
+    exhausted.set(tenant, [...mine, t]);
+    return repeat || exhausted.size >= widespreadTenants;
   }
 
   function onSuccess() {
@@ -152,16 +205,32 @@ export function createRateGate(options) {
       const original = /** @type {any} */ (ctx)[name];
       if (typeof original !== 'function') continue;
       gated[name] = async (/** @type {any[]} */ ...args) => {
-        const dispatchedAt = await take(/** @type {any} */ (ctx));
-        try {
-          const result = await original.apply(ctx, args);
-          onSuccess();
-          return result;
-        } catch (err) {
-          const e = /** @type {any} */ (err);
-          if (e?.status === 429 && e?.code !== BREAKER_OPEN_CODE) on429(dispatchedAt, e.retryAfter);
-          else if (typeof e?.status === 'number' && e.status < 400) onSuccess();
-          throw err;
+        for (let attempt = 0; ; attempt++) {
+          const dispatchedAt = await take(/** @type {any} */ (ctx));
+          try {
+            const result = await original.apply(ctx, args);
+            if (attempt > 0) state.challengeRecovered += 1;
+            onSuccess();
+            return result;
+          } catch (err) {
+            const e = /** @type {any} */ (err);
+            if (isChallenge429(e)) {
+              state.rateLimited += 1;
+              if (attempt < challengeRetries) {
+                state.challengeRetries += 1;
+                await abortableSleep(challengeDelayMs, /** @type {any} */ (ctx), currentAbortSignal());
+                continue;
+              }
+              if (challengeExhausted(tenantOf(args[0]))) {
+                state.rateLimited -= 1; // on429 counts this answer
+                on429(dispatchedAt, e.retryAfter);
+              }
+              throw err;
+            }
+            if (e?.status === 429 && e?.code !== BREAKER_OPEN_CODE) on429(dispatchedAt, e.retryAfter);
+            else if (typeof e?.status === 'number' && e.status < 400) onSuccess();
+            throw err;
+          }
         }
       };
     }

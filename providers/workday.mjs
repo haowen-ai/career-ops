@@ -72,6 +72,9 @@ export function workdayRequestStats() {
     rateLimited: gate?.state.rateLimited ?? null,
     paceRecovered: gate?.state.recovered ?? null,
     breakerOpen: gate?.state.breakerOpen ?? false,
+    challengeRetries: gate?.state.challengeRetries ?? 0,
+    challengeRecovered: gate?.state.challengeRecovered ?? 0,
+    globalBackoffs: gate?.state.globalBackoffs ?? 0,
     ...detailStats(),
   };
 }
