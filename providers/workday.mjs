@@ -13,7 +13,7 @@
 
 import { BROWSER_LIKE_USER_AGENT, fetchJsonWithRetry, sleep } from './_http.mjs';
 import { BREAKER_OPEN_CODE, createRateGate, resolveRpm } from './_rate-gate.mjs';
-import { createEarlyStop, markCollection } from './_early-stop.mjs';
+import { markCollection } from './_early-stop.mjs';
 
 // Why one paginated pass (the unfaceted root crawl, or one facet-split slice)
 // stopped. COMPLETE covers both "ran out of pages" and "hit the offset
@@ -221,9 +221,44 @@ export function fullReadIsCheaper(boardTotal, filteredQueries) {
 }
 
 /**
- * True when an incremental caller (ctx.earlyStopBeforeMs + ctx.isKnownListing) can skip a whole board: page 0 of
- * the unfiltered board (newest first) is non-empty, its dates never go up, every row is dated, and even its newest
- * row is older than the bound. Anything posted later would sit above it on page 0.
+ * Early stop for one Workday query that has no search text (the whole board or a facet slice), for an incremental
+ * caller (ctx.earlyStopBeforeMs = its last complete read minus a margin, ctx.isKnownListing). Workday lists those
+ * newest first by day label, but not strictly: a "Yesterday" row can sit among "Today" rows, "3 Days Ago" among
+ * "2 Days Ago" (Baker Hughes, 2026-12-04). So the order check allows EARLY_STOP_MARGIN_MS of jitter: a row may be at
+ * most that much newer than the oldest dated row seen so far, or the list counts as unordered and never stops.
+ * The walk stops after a page whose rows the caller all has and whose newest dated row is older than the bound by
+ * more than that jitter, so no later row can be newer than the bound. Undated rows ("Posted 30+ Days Ago") are old
+ * by definition and are ignored by the order check; a page needs at least one dated row to stop.
+ * @param {any} ctx
+ */
+export function createWorkdayEarlyStop(ctx) {
+  const before = Number(ctx?.earlyStopBeforeMs);
+  const isKnown = typeof ctx?.isKnownListing === 'function' ? ctx.isKnownListing : null;
+  if (!Number.isFinite(before) || !isKnown) return null;
+  let oldest = Infinity;
+  let ordered = true;
+  return {
+    /** @param {Array<{postedAt?: number}>} jobs one page in list order @returns {boolean} stop after this page */
+    page(jobs) {
+      let newest = -Infinity;
+      for (const job of jobs) {
+        if (typeof job?.postedAt !== 'number') continue;
+        if (job.postedAt > oldest + EARLY_STOP_MARGIN_MS) ordered = false;
+        oldest = Math.min(oldest, job.postedAt);
+        newest = Math.max(newest, job.postedAt);
+      }
+      if (!ordered || !jobs.length || newest === -Infinity) return false;
+      if (!(newest < before - EARLY_STOP_MARGIN_MS)) return false;
+      return jobs.every((job) => isKnown(job));
+    },
+  };
+}
+
+/**
+ * True when an incremental caller can skip a whole board: on page 0 of the unfiltered board (newest first), even
+ * the newest dated row is older than the bound by more than the day-label jitter, and the dates keep that order
+ * (see createWorkdayEarlyStop). Anything posted later would sit near the top of page 0. Undated rows ("Posted
+ * 30+ Days Ago") are old and ignored; a page 0 with no dated row proves nothing.
  * @param {Array<{postedAt?: number}>} pageJobs - Parsed page 0 of the whole board, in list order.
  * @param {any} ctx
  */
@@ -231,13 +266,15 @@ export function boardIsUnchangedSince(pageJobs, ctx) {
   const before = Number(ctx?.earlyStopBeforeMs);
   if (!Number.isFinite(before) || typeof ctx?.isKnownListing !== 'function') return false;
   if (!Array.isArray(pageJobs) || pageJobs.length === 0) return false;
-  let last = Infinity;
+  let oldest = Infinity;
+  let newest = -Infinity;
   for (const job of pageJobs) {
-    if (typeof job?.postedAt !== 'number') return false;
-    if (job.postedAt > last) return false;
-    last = job.postedAt;
+    if (typeof job?.postedAt !== 'number') continue;
+    if (job.postedAt > oldest + EARLY_STOP_MARGIN_MS) return false;
+    oldest = Math.min(oldest, job.postedAt);
+    newest = Math.max(newest, job.postedAt);
   }
-  return pageJobs[0].postedAt < before;
+  return newest !== -Infinity && newest < before - EARLY_STOP_MARGIN_MS;
 }
 
 /** `entry.keyword_min_total` when it is a positive integer, else null (= always search). */
@@ -1206,9 +1243,10 @@ export default {
       // does nothing for a tenant that died on a rate limit rather than hit the cap.
       let stopReason = STOP_REASON.COMPLETE;
       if (pageIsPastWindow(jobs, sinceMs)) stopReason = STOP_REASON.EARLY_STOP;
-      // Each query is its own stream: its order is checked, never assumed, so a keyword query (Workday sorts
-      // those by relevance) never stops here, while the whole board and a facet slice (newest first) can.
-      const knownStop = ctxCap === Infinity ? createEarlyStop(ctx) : null;
+      // Only a query without search text can stop: Workday sorts the whole board and a facet slice newest
+      // first, but a keyword query by relevance, where a stretch that happens to look ordered proves nothing
+      // about the pages after it. The order is still checked, never assumed.
+      const knownStop = ctxCap === Infinity && !searchText ? createWorkdayEarlyStop(ctx) : null;
       if (stopReason === STOP_REASON.COMPLETE && knownStop?.page(jobs)) stopReason = STOP_REASON.KNOWN_STOP;
       // Some tenants' CXS responses never include postedOn at all (e.g.
       // adventhealth, on every page). Early-stop can't apply then — there's

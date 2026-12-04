@@ -445,8 +445,9 @@ test('whole board newest first: stops at a page of known listings older than the
   const make = dated((k) => (k < 30 ? 0 : Math.floor(k / 10)));
   const { ctx, calls } = makeCtx({ '': { total: 400, n: 400, make } });
   const known = (job) => Number(/(\d+)$/.exec(job.title)[1]) >= 30;
-  const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
-  // Page 2 (rows 40-59) is all known but its tail is 5 days old → stop there.
+  // Bound: one day ago; a page may stop once its newest row is more than the 2-day label jitter older (3 days).
+  const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: Date.now() - 1 * 86_400_000 });
+  // Page 2 (rows 40-59, 4-5 days old) is all known and older than that → stop there.
   assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40]);
   assert.equal(jobs.length, 60);
   assert.equal(jobs.collection.status, 'early_stopped');
@@ -478,13 +479,13 @@ test('a cut-short read carries no collection status (no watermark move)', async 
 test('board unchanged since the bound: page 0 newest row is older → no facet or term query', async () => {
   const make = dated((k) => 6 + Math.floor(k / 5));
   const { ctx, calls } = makeCtx({ '': { total: 900, n: 900, make } });
-  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'] }, { ...ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern', 'student'] }, { ...ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 3 * 86_400_000 });
   assert.equal(calls.length, 1);
   assert.equal(jobs.length, 20);
   assert.equal(jobs.collection.status, 'early_stopped');
 });
 
-test('board with a posting newer than the bound, or an undated top row, is read as usual', async () => {
+test('board with a posting newer than the bound is read as usual; an undated ("30+ Days Ago") top row is ignored', async () => {
   const fresh = dated((k) => (k === 0 ? 1 : 9));
   const a = makeCtx({ '': { total: 900, n: 900, make: fresh }, intern: { total: 1, n: 1 } });
   await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...a.ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
@@ -492,7 +493,7 @@ test('board with a posting newer than the bound, or an undated top row, is read 
   const undated = (tag, offset, n) => dated(() => 9)(tag, offset, n).map((j, i) => (offset + i === 0 ? { ...j, postedOn: 'Posted 30+ Days Ago' } : j));
   const b = makeCtx({ '': { total: 900, n: 900, make: undated }, intern: { total: 1, n: 1 } });
   await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...b.ctx, isKnownListing: () => false, earlyStopBeforeMs: Date.now() - 4 * 86_400_000 });
-  assert.ok(b.calls.some((c) => c.searchText === 'intern'));
+  assert.equal(b.calls.length, 1, 'a pinned 30+ day row on top does not hide that nothing is new');
   const c = makeCtx({ '': { total: 900, n: 900, make: dated(() => 9) }, intern: { total: 1, n: 1 } });
   await workday.fetch({ ...ENTRY, keywords: ['intern'] }, c.ctx); // no bound → usual read
   assert.ok(c.calls.some((x) => x.searchText === 'intern'));
@@ -506,8 +507,39 @@ test('"Posted Today" rows on later pages keep the same date, so the order holds 
   Date.now = () => (t += 5_000); // every read of the clock is 5 s later, as when pages arrive seconds apart
   try {
     const known = (job) => Number(/(\d+)$/.exec(job.title)[1]) >= 30;
-    const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: realNow() - 4 * 86_400_000 });
+    const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: realNow() - 1 * 86_400_000 });
     assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40]);
     assert.equal(jobs.collection.status, 'early_stopped');
   } finally { Date.now = realNow; }
+});
+
+test('a keyword query never stops early, even when its pages look newest first', async () => {
+  const make = dated((k) => 9 + Math.floor(k / 20));
+  const { ctx, calls } = makeCtx({ '': { total: 3000, n: 3000 }, intern: { total: 100, n: 100, make, tag: 'intern' } });
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...ctx, isKnownListing: () => true, earlyStopBeforeMs: Date.now() });
+  assert.equal(calls.filter((c) => c.searchText === 'intern').length, 5);
+  assert.equal(jobs.collection.status, 'complete');
+});
+
+test('day-label jitter ("Yesterday" among "Today", 3 among 2 days) still stops; a row 3+ days out of order never does', async () => {
+  const { createWorkdayEarlyStop } = mod;
+  const now = Date.now();
+  const at = (days) => ({ postedAt: now - days * 86_400_000 });
+  const es = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true });
+  assert.equal(es.page([at(0), at(1), at(0)]), false); // too new
+  assert.equal(es.page([at(2), at(3), at(2)]), false); // newest 2 days: not older than bound - jitter (3 days)
+  assert.equal(es.page([at(4), at(5), at(4), {}]), true);
+  const broken = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true });
+  assert.equal(broken.page([at(9), at(9)]), true);
+  const broken2 = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true });
+  assert.equal(broken2.page([at(9), at(5)]), false); // 4 days newer than a row above it: unordered for good
+  assert.equal(broken2.page([at(10), at(11)]), false);
+  assert.equal(createWorkdayEarlyStop({ earlyStopBeforeMs: now }), null, 'no known-listing check, no early stop');
+});
+
+test('a page of known rows not yet older than the bound does not stop', async () => {
+  const { createWorkdayEarlyStop } = mod;
+  const now = Date.now();
+  const es = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: (j) => j.k });
+  assert.equal(es.page([{ postedAt: now - 5 * 86_400_000, k: true }, { postedAt: now - 5 * 86_400_000, k: false }]), false, 'one unknown row');
 });
