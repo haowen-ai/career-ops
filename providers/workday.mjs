@@ -318,6 +318,10 @@ const EARLY_STOP_CONFIRM_PAGES = 2;
  * the first block would never reach the second, so career-journal reads a list with this mark in full.
  */
 export const WORKDAY_TWO_BLOCK_MARK = 'order:two-block';
+// Read-plan entry (not a query stream): tonight's newest-first walk passed ctx.workdayIncremental.maxPostings (or the
+// offset ceiling) before reaching rows older than its bound, so the list was read with its full plan. A caller skips
+// the walk while the mark is in the stored plan; the next full read rewrites the plan without it.
+export const WORKDAY_WALK_TOO_LONG_MARK = 'order:walk-too-long';
 /** Tracks one no-search-text stream in list order; `twoBlock` turns true at a dated row after an undated one. */
 function createOrderWatch() {
   let undatedSeen = false;
@@ -1280,6 +1284,8 @@ export default {
     let knownStops = 0;
     // Set when any no-search-text stream read here shows a dated block after undated rows (WORKDAY_TWO_BLOCK_MARK).
     let twoBlock = false;
+    // Set when a nightly walk passed its limit and the list fell back to its full plan (WORKDAY_WALK_TOO_LONG_MARK).
+    let walkTooLong = false;
     const jobs = await (async () => {
     const ep = resolveEndpoint(entry);
     if (!ep) throw new Error(`workday: cannot derive CXS endpoint for ${entry.name}`);
@@ -1615,7 +1621,8 @@ export default {
      * keeps it going. A row without a usable date ("Posted 30+ Days Ago", or no label) never counts as old: some
      * lists start a second newest-first block after the 30+ block (BeOne Medicines, 2026-12-04). Every row read is
      * returned (filtered by `keep`); titles are judged downstream like a whole-board read. Returns null when the walk
-     * cannot finish (offset ceiling, page cap, failed page): the caller then runs its full plan.
+     * cannot finish (failed page, or too long: past `walkLimit` rows, the offset ceiling or the page cap, which also
+     * sets `walkTooLong`): the caller then runs its full plan.
      * @param {Record<string, string[]>} applied
      * @param {any} prefetched unfiltered page 0 already in hand, for a walk over the whole board
      * @param {(job: any) => boolean} keep
@@ -1628,7 +1635,7 @@ export default {
       let run = 0;
       const order = createOrderWatch();
       for (let page = 0; ; page++) {
-        if (page >= maxPages || page * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) return null;
+        if (page >= maxPages || page * PAGE_SIZE >= walkLimit) { walkTooLong = true; return null; }
         let json;
         if (page === 0 && prefetched !== undefined) json = prefetched;
         else {
@@ -1649,7 +1656,7 @@ export default {
         if (raw < PAGE_SIZE || (total !== null && (page + 1) * PAGE_SIZE >= total)) {
           // A list that ends at the offset ceiling may be clamped (Workday reports total 2000 for a bigger list):
           // the walk did not reach its end, so the full plan (with its facet split) reads it.
-          if ((page + 1) * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) return null;
+          if ((page + 1) * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) { walkTooLong = true; return null; }
           return { rows, pages: page + 1 };
         }
         const old = pageJobs.length > 0 && pageJobs.every((job) => typeof job?.postedAt === 'number' && job.postedAt < before);
@@ -1674,8 +1681,10 @@ export default {
       return out;
     };
     const incremental = ctxCap === Infinity && Number.isFinite(Number(ctx?.workdayIncremental?.beforeMs)) ? ctx.workdayIncremental : null;
-    // Lists at or over this size keep their full plan (ctx.workdayIncremental.maxPostings, capped at the offset
-    // ceiling): a big list adds so many postings a night that its walk costs more than its student facet and terms.
+    // How far a walk may go, in rows of the walked stream (ctx.workdayIncremental.maxPostings, capped at the offset
+    // ceiling). Every list is walked whatever its size (newest first even at 4000+ postings, PACS Group 2026-12-04);
+    // only a list that adds more than this between reads (O'Reilly, Dollar Tree, CVS, ...: hundreds a day) stops
+    // there and reads its full plan, marked WORKDAY_WALK_TOO_LONG_MARK.
     const walkLimit = Number.isInteger(incremental?.maxPostings) && incremental.maxPostings > 0
       ? Math.min(incremental.maxPostings, WORKDAY_OFFSET_CEILING) : WORKDAY_OFFSET_CEILING;
 
@@ -1724,11 +1733,8 @@ export default {
       } else stats.usFacetAbsent++;
       // Nightly incremental read: the US slice (or the whole board) newest first, plus the unlocated postings from
       // the whole board when the board has any. The student facet and keyword passes run only on full-read nights.
-      // A list at or over the offset ceiling (O'Reilly, Dollar Tree, CVS, ...: hundreds of new postings a day) could
-      // not finish a walk under it; it keeps its full plan instead of walking up to the ceiling first.
-      if (incremental && Number.isInteger(boardTotal) && boardTotal >= walkLimit) {
-        console.error(`ℹ️  workday: ${entry.name} has ${boardTotal} postings, over the walk limit; reading the full plan`);
-      } else if (incremental) {
+      // A walk that passes walkLimit stops there and the full plan runs (see walkNewest).
+      if (incremental) {
         const main = await walkNewest(baseFacets, us ? undefined : firstPage);
         const unlocated = main && us && unlocatedOnBoard > 0 ? await walkNewest({}, firstPage, (job) => job[UNLOCATED] === true) : null;
         if (main && (!us || unlocatedOnBoard === 0 || unlocated)) {
@@ -1741,7 +1747,7 @@ export default {
           }
           return out;
         }
-        console.error(`ℹ️  workday: ${entry.name} incremental walk could not finish; reading the full plan`);
+        console.error(`ℹ️  workday: ${entry.name} incremental walk could not finish${walkTooLong ? ` within ${walkLimit} postings` : ''}; reading the full plan`);
       }
       /**
        * The same student queries without the country filter, keeping only rows that list no location, added to
@@ -1947,8 +1953,7 @@ export default {
     }
     if (incremental) {
       const page0 = await runRoot(() => fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}) }, RETRY_POLICY));
-      const size = Math.max(typeof page0?.total === 'number' ? page0.total : 0, trueTotalFromFacets(Array.isArray(page0?.facets) ? page0.facets : []) ?? 0);
-      const main = size >= walkLimit ? null : await walkNewest({}, page0);
+      const main = await walkNewest({}, page0);
       if (main) return finishIncremental([main], [workdayStreamKey('', {})]);
       return finishFull(await crawl('', page0));
     }
@@ -2241,6 +2246,7 @@ export default {
     // a read that reached the end of every query.
     if (jobs?.collection?.status === 'complete' && knownStops > 0) markCollection(jobs, 'early_stopped');
     if (twoBlock) streamsRead.add(WORKDAY_TWO_BLOCK_MARK);
+    if (walkTooLong) streamsRead.add(WORKDAY_WALK_TOO_LONG_MARK);
     if (jobs?.collection) Object.defineProperty(jobs, 'readPlan', { value: { streams: [...streamsRead].sort() }, enumerable: false, configurable: true, writable: true });
     return jobs;
   },

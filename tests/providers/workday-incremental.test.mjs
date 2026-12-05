@@ -174,23 +174,37 @@ test('a dated block after the undated rows marks the read plan (order:two-block)
   assert.ok(!(await workday.fetch(ENTRY, c3)).readPlan.streams.includes(mod.WORKDAY_TWO_BLOCK_MARK), 'an ordinary list is not marked');
 });
 
-test('a list of 2000+ postings keeps its full plan without walking first', async () => {
-  const rows = Array.from({ length: 2100 }, (_, i) => usRow(i < 30 ? 0 : 9, i % 100 === 0 ? { intern: true, title: 'Ops Intern' } : {}));
+test('a 4000-posting list is walked newest first and stops after its confirm pages (no full plan)', async () => {
+  // PACS Group (pacs.wd108, 4626 postings), 2026-12-04: newest first by default; the whole-board size alone must not
+  // send it to the keyword plan.
+  const rows = [...Array.from({ length: 4000 }, (_, i) => usRow(i < 30 ? 0 : 9, i % 100 === 0 ? { intern: true, title: 'Ops Intern' } : {})),
+    { age: 30, us: false, located: true }];
   const { ctx, calls } = makeBoard(rows);
   const jobs = await workday.fetch({ ...ENTRY, max_pages: 200 }, incr(ctx));
   const usWalk = calls.filter((c) => !c.searchText && c.appliedFacets?.[COUNTRY]?.length === 1 && !c.appliedFacets?.[STUDENT]);
-  assert.ok(usWalk.length <= 1, `no US walk before the full plan (${usWalk.length} US pages)`);
-  assert.ok(searchesOrFacets(calls).length > 0);
-  assert.notEqual(jobs.keywordSearch?.mode, 'incremental');
+  assert.deepEqual(usWalk.map((c) => c.offset), [0, 20, 40, 60]);
+  assert.equal(searchesOrFacets(calls).length, 0, 'no keyword or student-facet query');
+  assert.equal(jobs.keywordSearch.mode, 'incremental');
+  assert.ok(!jobs.readPlan.streams.includes(mod.WORKDAY_WALK_TOO_LONG_MARK));
 });
 
-test('ctx.workdayIncremental.maxPostings: a list at or over it keeps its full plan', async () => {
-  const rows = [...Array.from({ length: 30 }, () => usRow(0)), ...Array.from({ length: 600 }, () => usRow(9, { intern: true }))];
+test('ctx.workdayIncremental.maxPostings caps the walk: a walk that passes it reads the full plan and marks order:walk-too-long', async () => {
+  const rows = [...Array.from({ length: 700 }, () => usRow(0)), ...Array.from({ length: 300 }, () => usRow(9, { intern: true }))];
   const small = makeBoard(rows);
-  const walked = await workday.fetch(ENTRY, { ...incr(small.ctx), workdayIncremental: { ...incr(small.ctx).workdayIncremental, maxPostings: 1000 } });
+  const s = incr(small.ctx);
+  const walked = await workday.fetch(ENTRY, { ...s, workdayIncremental: { ...s.workdayIncremental, maxPostings: 1000 } });
   assert.equal(walked.keywordSearch.mode, 'incremental');
+  assert.ok(!walked.readPlan.streams.includes('order:walk-too-long'));
   const big = makeBoard(rows);
-  const full = await workday.fetch(ENTRY, { ...incr(big.ctx), workdayIncremental: { ...incr(big.ctx).workdayIncremental, maxPostings: 500 } });
+  const b = incr(big.ctx);
+  const full = await workday.fetch(ENTRY, { ...b, workdayIncremental: { ...b.workdayIncremental, maxPostings: 600 } });
+  const usWalk = big.calls.filter((c) => !c.searchText && c.appliedFacets?.[COUNTRY]?.length === 1 && !c.appliedFacets?.[STUDENT]);
+  assert.ok(usWalk.length <= 30 + 1, `the walk stops at maxPostings (${usWalk.length} US pages)`);
   assert.notEqual(full.keywordSearch?.mode, 'incremental');
-  assert.ok(searchesOrFacets(big.calls).length > 0);
+  assert.ok(searchesOrFacets(big.calls).length > 0, 'full plan ran');
+  assert.equal(mod.WORKDAY_WALK_TOO_LONG_MARK, 'order:walk-too-long');
+  assert.ok(full.readPlan.streams.includes('order:walk-too-long'));
+  // A full read without ctx.workdayIncremental never carries the mark.
+  const weekly = makeBoard(rows);
+  assert.ok(!(await workday.fetch(ENTRY, weekly.ctx)).readPlan.streams.includes('order:walk-too-long'));
 });
