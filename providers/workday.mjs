@@ -1578,6 +1578,66 @@ export default {
       }
     }
 
+    /**
+     * The nightly incremental read (ctx.workdayIncremental = { beforeMs, confirmPages }, career-journal plan
+     * 2026-12-04): walks one no-search-text query newest first from offset 0 and stops after `confirmPages` pages in
+     * a row on which every row is dated older than `beforeMs`. Order and known ids are not needed: a page counts as
+     * old only when all of its rows are, so an old pinned row cannot end the walk and a new row anywhere on a page
+     * keeps it going. A row without a usable date ("Posted 30+ Days Ago", or no label) never counts as old: some
+     * lists start a second newest-first block after the 30+ block (BeOne Medicines, 2026-12-04). Every row read is
+     * returned (filtered by `keep`); titles are judged downstream like a whole-board read. Returns null when the walk
+     * cannot finish (offset ceiling, page cap, failed page): the caller then runs its full plan.
+     * @param {Record<string, string[]>} applied
+     * @param {any} prefetched unfiltered page 0 already in hand, for a walk over the whole board
+     * @param {(job: any) => boolean} keep
+     */
+    const walkNewest = async (applied, prefetched, keep = () => true) => {
+      const before = Number(incremental.beforeMs);
+      const confirm = Number.isInteger(incremental.confirmPages) && incremental.confirmPages >= 1 ? incremental.confirmPages : EARLY_STOP_CONFIRM_PAGES;
+      const rows = [];
+      let total = null;
+      let run = 0;
+      for (let page = 0; ; page++) {
+        if (page >= maxPages || page * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) return null;
+        let json;
+        if (page === 0 && prefetched !== undefined) json = prefetched;
+        else {
+          await sleep(INTER_PAGE_DELAY_MS, ctx);
+          try {
+            json = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(page * PAGE_SIZE, applied) }, RETRY_POLICY);
+          } catch (err) {
+            console.error(`⚠️  workday: ${entry.name} incremental walk failed at page ${page + 1} (${err.message}); reading the full plan`);
+            return null;
+          }
+        }
+        if (page === 0 && typeof json?.total === 'number' && json.total > 0) total = json.total;
+        const pageJobs = parseWorkdayResponse(json, entry, listedAt);
+        for (const job of pageJobs) if (keep(job)) rows.push(job);
+        const raw = Array.isArray(json?.jobPostings) ? json.jobPostings.length : 0;
+        if (raw < PAGE_SIZE || (total !== null && (page + 1) * PAGE_SIZE >= total)) return { rows, pages: page + 1 };
+        const old = pageJobs.length > 0 && pageJobs.every((job) => typeof job?.postedAt === 'number' && job.postedAt < before);
+        run = old ? run + 1 : 0;
+        if (run >= confirm) return { rows, pages: page + 1 };
+      }
+    };
+    /** Rows of several walks, deduped, enriched and marked as an incremental (early_stopped) read of `streams`. */
+    const finishIncremental = async (walks, streams, extra = {}) => {
+      const seen = new Set();
+      const out = [];
+      for (const walk of walks) for (const job of walk.rows) {
+        const key = workdayDedupKey(job) ?? job.url;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(job);
+      }
+      await enrichPlaceholders(out);
+      for (const key of streams) streamsRead.add(key);
+      out.keywordSearch = { mode: 'incremental', pages: walks.reduce((sum, walk) => sum + walk.pages, 0), ...extra };
+      markCollection(out, 'early_stopped');
+      return out;
+    };
+    const incremental = ctxCap === Infinity && Number.isFinite(Number(ctx?.workdayIncremental?.beforeMs)) ? ctx.workdayIncremental : null;
+
     const keywords = ctxCap === Infinity ? resolveKeywords(entry) : [];
     if (keywords.length > 0) {
       const minTotal = resolveKeywordMinTotal(entry);
@@ -1621,6 +1681,23 @@ export default {
         if (unlocatedOnBoard > 0) stats.unlocatedBoards++;
         console.error(`ℹ️  workday: ${entry.name} US filter ${us.facetParameter}=${JSON.stringify(us.descriptor)} (${us.count ?? '?'} of ${firstPage?.total ?? '?'} jobs, ${unlocatedOnBoard} without a location)`);
       } else stats.usFacetAbsent++;
+      // Nightly incremental read: the US slice (or the whole board) newest first, plus the unlocated postings from
+      // the whole board when the board has any. The student facet and keyword passes run only on full-read nights.
+      if (incremental) {
+        const main = await walkNewest(baseFacets, us ? undefined : firstPage);
+        const unlocated = main && us && unlocatedOnBoard > 0 ? await walkNewest({}, firstPage, (job) => job[UNLOCATED] === true) : null;
+        if (main && (!us || unlocatedOnBoard === 0 || unlocated)) {
+          const streams = [workdayStreamKey('', baseFacets), ...(unlocated ? [workdayStreamKey('', {}, 'unlocated')] : [])];
+          const out = await finishIncremental([main, ...(unlocated ? [unlocated] : [])], streams, { boardTotal });
+          if (usFacet) {
+            usFacet.unlocatedFound = unlocated ? unlocated.rows.length : 0;
+            out.usFacet = usFacet;
+            out.keywordSearch = { ...out.keywordSearch, usFacet };
+          }
+          return out;
+        }
+        console.error(`ℹ️  workday: ${entry.name} incremental walk could not finish; reading the full plan`);
+      }
       /**
        * The same student queries without the country filter, keeping only rows that list no location, added to
        * `jobs` (deduped). Only on a US board that has such postings. A failed pass marks the read cut short.
@@ -1822,6 +1899,12 @@ export default {
           keywords.map((term) => ({ key: term, searchText: term, applied: baseFacets })));
       }
       return wholeRead();
+    }
+    if (incremental) {
+      const page0 = await runRoot(() => fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}) }, RETRY_POLICY));
+      const main = await walkNewest({}, page0);
+      if (main) return finishIncremental([main], [workdayStreamKey('', {})]);
+      return finishFull(await crawl('', page0));
     }
     return finishFull(await crawl(''));
 

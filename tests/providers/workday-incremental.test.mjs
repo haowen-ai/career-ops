@@ -1,0 +1,149 @@
+// tests/providers/workday-incremental.test.mjs — the nightly incremental Workday read (ctx.workdayIncremental, set by
+// career-journal when a list had a clean read under the same rules and its weekly full read is not due). It reads
+// only the newest-first no-search-text stream (the US country slice when the board has one, else the whole board)
+// and stops after `confirmPages` pages in a row on which every row is dated older than the bound. Shapes from the
+// 2026-12-04 replays: an old pinned row above the Today block, a second newest-first block after the undated
+// "30+ Days Ago" rows (BeOne Medicines), an intern posting tagged with another job type, postings with no location.
+//
+// Run:  node --test tests/providers/workday-incremental.test.mjs
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const mod = await import(pathToFileURL(join(ROOT, 'providers/workday.mjs')).href);
+const workday = mod.default;
+const { workdayStreamKey } = mod;
+
+const DAY = 86_400_000;
+const PAGE = 20;
+const ENTRY = { name: 'Acme', careers_url: 'https://acme.wd1.myworkdayjobs.com/acme', keywords: ['intern', 'co-op'] };
+const COUNTRY = 'locationCountry';
+const STUDENT = 'workerSubType';
+
+// One board: rows in list order. row = { age (days; null = "Posted 30+ Days Ago"; undefined = no label), us, located,
+// intern (tagged with the student job type), title }.
+function makeBoard(rows) {
+  const calls = [];
+  const posted = (age) => (age === undefined ? undefined : age === null ? 'Posted 30+ Days Ago'
+    : age === 0 ? 'Posted Today' : age === 1 ? 'Posted Yesterday' : `Posted ${age} Days Ago`);
+  const ctx = {
+    transport: 'http', workdayGate: null, includeUndated: true,
+    fetchText: async () => { throw new Error('fetchText should not be called'); },
+    sleep: async () => {},
+    fetchJson: async (url, opts) => {
+      if (!opts?.body) return { jobPostingInfo: {} };
+      const body = JSON.parse(opts.body);
+      calls.push(body);
+      const applied = body.appliedFacets || {};
+      let list = rows.map((row, k) => ({ ...row, k }));
+      if (applied[COUNTRY]) list = list.filter((r) => r.located && (applied[COUNTRY].includes('us') ? (applied[COUNTRY].includes('ca') || r.us) : !r.us));
+      if (applied[STUDENT]) list = list.filter((r) => r.intern);
+      if (body.searchText) list = list.filter((r) => (r.title ?? '').toLowerCase().includes(body.searchText));
+      const page = list.slice(body.offset, body.offset + PAGE);
+      const us = rows.filter((r) => r.located && r.us).length;
+      const ca = rows.filter((r) => r.located && !r.us).length;
+      return {
+        total: list.length,
+        facets: [
+          { facetParameter: COUNTRY, descriptor: 'Country', values: [{ id: 'us', descriptor: 'United States of America', count: us }, ...(ca ? [{ id: 'ca', descriptor: 'Canada', count: ca }] : [])] },
+          { facetParameter: STUDENT, descriptor: 'Job Type', values: [{ id: 'stu', descriptor: 'Intern', count: rows.filter((r) => r.intern).length }] },
+        ],
+        jobPostings: page.map((r) => ({
+          title: r.title ?? `job ${r.k}`,
+          externalPath: `/job/${r.located ? 'Austin-TX' : 'x'}/job-${r.k}_R${String(r.k).padStart(5, '0')}`,
+          ...(r.located ? { locationsText: r.us ? 'Austin, TX' : 'Toronto, ON' } : {}),
+          ...(posted(r.age) ? { postedOn: posted(r.age) } : {}),
+        })),
+      };
+    },
+  };
+  return { ctx, calls };
+}
+const usRow = (age, extra = {}) => ({ age, us: true, located: true, ...extra });
+const rowNo = (job) => Number(/_R(\d+)/.exec(job.url)[1]);
+const incr = (ctx, beforeDays = 2, confirmPages = 2) => ({ ...ctx, workdayIncremental: { beforeMs: Date.now() - beforeDays * DAY, confirmPages } });
+const usStream = workdayStreamKey('', { [COUNTRY]: ['us'] });
+const searchesOrFacets = (calls) => calls.filter((c) => c.searchText || c.appliedFacets?.[STUDENT]);
+
+test('pinned old row above the Today block: the walk keeps going through the new rows and stops after two old pages', async () => {
+  const rows = [usRow(12, { title: 'Pinned evergreen role' }), ...Array.from({ length: 25 }, () => usRow(0)),
+    ...Array.from({ length: 200 }, (_, i) => usRow(5 + Math.floor(i / 20))), { age: 30, us: false, located: true }];
+  const { ctx, calls } = makeBoard(rows);
+  const jobs = await workday.fetch(ENTRY, incr(ctx));
+  const usCalls = calls.filter((c) => c.appliedFacets?.[COUNTRY]?.length === 1);
+  // US pages 0 (pinned + 19 new) and 1 (6 new + old) are not all old; pages 2 and 3 are → stop.
+  assert.deepEqual(usCalls.map((c) => c.offset), [0, 20, 40, 60]);
+  assert.equal(searchesOrFacets(calls).length, 0, 'no keyword or student-facet query on an incremental night');
+  for (let k = 1; k <= 25; k++) assert.ok(jobs.some((j) => rowNo(j) === k), `new row ${k} read`);
+  assert.equal(jobs.collection.status, 'early_stopped');
+  assert.deepEqual(jobs.readPlan, { streams: [usStream] });
+  assert.equal(jobs.keywordSearch.mode, 'incremental');
+});
+
+test('an intern tagged with another job type, posted today on a facet + keyword board, is read (title filtered later)', async () => {
+  const rows = [...Array.from({ length: 30 }, (_, i) => usRow(0, i === 27 ? { title: 'Finance Intern - Summer 2027' } : {})),
+    ...Array.from({ length: 120 }, () => usRow(9)), ...Array.from({ length: 40 }, () => usRow(20, { intern: true, title: 'Engineering Intern' }))];
+  const { ctx, calls } = makeBoard(rows);
+  const jobs = await workday.fetch(ENTRY, incr(ctx));
+  assert.ok(jobs.some((j) => j.title === 'Finance Intern - Summer 2027'));
+  assert.equal(searchesOrFacets(calls).length, 0);
+});
+
+test('a page with an undated row ("30+ Days Ago" or no label) never counts as old: a second dated block below it is reached', async () => {
+  // BeOne Medicines, 2026-12-04: dated rows, then a block of 30+ rows, then a newest-first block from Today again.
+  const rows = [...Array.from({ length: 32 }, () => usRow(10)), ...Array.from({ length: 25 }, () => usRow(null)),
+    ...Array.from({ length: 6 }, () => usRow(0, { title: 'New second block role' })), ...Array.from({ length: 100 }, () => usRow(15))];
+  const { ctx } = makeBoard(rows);
+  const jobs = await workday.fetch(ENTRY, incr(ctx));
+  for (let k = 57; k <= 62; k++) assert.ok(jobs.some((j) => rowNo(j) === k), `row ${k} (Today, after the 30+ block) read`);
+  const { ctx: ctx2, calls: calls2 } = makeBoard([...Array.from({ length: 60 }, () => usRow(undefined))]);
+  const jobs2 = await workday.fetch(ENTRY, incr(ctx2));
+  assert.equal(jobs2.length, 60, 'a tenant without postedOn is read to its end');
+  assert.equal(searchesOrFacets(calls2).length, 0);
+});
+
+test('postings with no location: the whole board is walked newest first and only its unlocated rows are added', async () => {
+  const rows = [usRow(0), { age: 0, us: false, located: false, title: 'Remote analyst' }, { age: 0, us: false, located: true },
+    ...Array.from({ length: 80 }, (_, i) => (i % 2 ? usRow(8) : { age: 8, us: false, located: false }))];
+  const { ctx, calls } = makeBoard(rows);
+  const jobs = await workday.fetch(ENTRY, incr(ctx));
+  assert.ok(jobs.some((j) => j.title === 'Remote analyst'));
+  assert.ok(!jobs.some((j) => rowNo(j) === 2), 'a located non-US row from the whole board is not added');
+  assert.equal(jobs.collection.status, 'early_stopped');
+  assert.deepEqual(jobs.readPlan.streams, [usStream, workdayStreamKey('', {}, 'unlocated')].sort());
+  assert.equal(searchesOrFacets(calls).length, 0);
+});
+
+test('a back-dated repost (new id, dated before the bound) below the stop is left for the weekly full read', async () => {
+  const rows = [...Array.from({ length: 5 }, () => usRow(0)), ...Array.from({ length: 100 }, () => usRow(6)),
+    usRow(9, { title: 'Reposted Intern', intern: true }), ...Array.from({ length: 40 }, () => usRow(12))];
+  const { ctx } = makeBoard(rows);
+  const nightly = await workday.fetch(ENTRY, incr(ctx));
+  assert.ok(!nightly.some((j) => j.title === 'Reposted Intern'));
+  const { ctx: fullCtx, calls } = makeBoard(rows);
+  const full = await workday.fetch(ENTRY, fullCtx);
+  assert.ok(full.some((j) => j.title === 'Reposted Intern'), 'the full read (no ctx.workdayIncremental) finds it');
+  assert.ok(searchesOrFacets(calls).length > 0, 'the full read runs the student plan');
+  assert.equal(full.collection.status, 'complete');
+});
+
+test('a walk that cannot finish under the offset ceiling falls back to the full plan in the same read', async () => {
+  const rows = Array.from({ length: 2100 }, (_, i) => usRow(i < 2050 ? 0 : 9, i % 100 === 0 ? { intern: true, title: 'Ops Intern' } : {}));
+  const { ctx, calls } = makeBoard(rows);
+  const jobs = await workday.fetch({ ...ENTRY, max_pages: 200 }, incr(ctx));
+  assert.ok(searchesOrFacets(calls).length > 0, 'student plan ran');
+  assert.ok(jobs.some((j) => j.title === 'Ops Intern'));
+  assert.notEqual(jobs.keywordSearch?.mode, 'incremental');
+});
+
+test('a board read without keywords walks the whole board the same way', async () => {
+  const rows = [...Array.from({ length: 22 }, () => usRow(0)), ...Array.from({ length: 200 }, () => usRow(7))];
+  const { ctx, calls } = makeBoard(rows);
+  const jobs = await workday.fetch({ name: 'Plain', careers_url: ENTRY.careers_url }, incr(ctx));
+  assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40, 60]);
+  assert.equal(jobs.collection.status, 'early_stopped');
+  assert.deepEqual(jobs.readPlan, { streams: [workdayStreamKey('', {})] });
+});
