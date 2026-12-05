@@ -292,35 +292,57 @@ function usFacetEnabled(entry) {
 }
 
 /**
- * Early stop for one Workday query that has no search text (the whole board or a facet slice), for an incremental
- * caller (ctx.earlyStopBeforeMs = its last complete read minus a margin, ctx.isKnownListing). Workday lists those
- * newest first by day label, but not strictly: a "Yesterday" row can sit among "Today" rows, "3 Days Ago" among
- * "2 Days Ago" (Baker Hughes, 2026-12-04). So the order check allows EARLY_STOP_MARGIN_MS of jitter: a row may be at
- * most that much newer than the oldest dated row seen so far, or the list counts as unordered and never stops.
- * The walk stops after a page whose rows the caller all has and whose newest dated row is older than the bound by
- * more than that jitter, so no later row can be newer than the bound. Undated rows ("Posted 30+ Days Ago") are old
- * by definition and are ignored by the order check; a page needs at least one dated row to stop.
- * @param {any} ctx
+ * The identity of one Workday query stream: its search text and its applied facets (parameter and value ids, sorted).
+ * Two reads of the same stream ask the board for the same list. The streams a read used are its read plan
+ * (jobs.readPlan.streams): the whole board, a facet slice, a facet plus a term, the US slice, the unlocated pass.
+ * @param {string} searchText
+ * @param {Record<string, string[]>} [appliedFacets]
  */
-export function createWorkdayEarlyStop(ctx) {
+export function workdayStreamKey(searchText, appliedFacets = {}) {
+  const facets = Object.entries(appliedFacets ?? {})
+    .map(([name, values]) => [name, [...(Array.isArray(values) ? values : [values])].map(String).sort()])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify([String(searchText ?? ''), facets]);
+}
+
+/** Pages in a row that must each prove themselves old and known before a walk stops (ctx.earlyStopConfirmPages). */
+const EARLY_STOP_CONFIRM_PAGES = 2;
+
+/**
+ * Early stop for one Workday query that has no search text (the whole board or a facet slice), for an incremental
+ * caller: ctx.earlyStopBeforeMs (its last complete read minus a margin), ctx.isKnownListing, and ctx.earlyStopStreams,
+ * the streams of the read that set that bound and the known ids (career-journal field finding 2026-12-04). A stream
+ * that read did not use may stop nowhere: its known ids came from another list (a student facet, older terms), so a
+ * known page can sit above rows the caller never saw. Workday lists newest first by day label, but not strictly: a
+ * "Yesterday" row can sit among "Today" rows, "3 Days Ago" among "2 Days Ago" (Baker Hughes, 2026-12-04). So the
+ * order check allows EARLY_STOP_MARGIN_MS of jitter: a row may be at most that much newer than the oldest dated row
+ * seen so far, or the list counts as unordered and never stops. A page counts toward a stop when every row on it is
+ * known, dated and older than the bound by more than that jitter; an undated row ("Posted 30+ Days Ago") never
+ * counts as older. The walk stops after ctx.earlyStopConfirmPages (default 2) such pages in a row.
+ * @param {any} ctx
+ * @param {string} streamKey workdayStreamKey of the query being walked
+ */
+export function createWorkdayEarlyStop(ctx, streamKey) {
   const before = Number(ctx?.earlyStopBeforeMs);
   const isKnown = typeof ctx?.isKnownListing === 'function' ? ctx.isKnownListing : null;
   if (!Number.isFinite(before) || !isKnown) return null;
+  if (!Array.isArray(ctx?.earlyStopStreams) || !ctx.earlyStopStreams.includes(streamKey)) return null;
+  const confirm = Number.isInteger(ctx?.earlyStopConfirmPages) && ctx.earlyStopConfirmPages >= 1 ? ctx.earlyStopConfirmPages : EARLY_STOP_CONFIRM_PAGES;
   let oldest = Infinity;
   let ordered = true;
+  let run = 0;
   return {
     /** @param {Array<{postedAt?: number}>} jobs one page in list order @returns {boolean} stop after this page */
     page(jobs) {
-      let newest = -Infinity;
       for (const job of jobs) {
         if (typeof job?.postedAt !== 'number') continue;
         if (job.postedAt > oldest + EARLY_STOP_MARGIN_MS) ordered = false;
         oldest = Math.min(oldest, job.postedAt);
-        newest = Math.max(newest, job.postedAt);
       }
-      if (!ordered || !jobs.length || newest === -Infinity) return false;
-      if (!(newest < before - EARLY_STOP_MARGIN_MS)) return false;
-      return jobs.every((job) => isKnown(job));
+      const old = ordered && jobs.length > 0 && jobs.every((job) => typeof job?.postedAt === 'number'
+        && job.postedAt < before - EARLY_STOP_MARGIN_MS && isKnown(job));
+      run = old ? run + 1 : 0;
+      return run >= confirm;
     },
   };
 }
@@ -1225,6 +1247,9 @@ export default {
    * @returns {Promise<Array<{title: string, url: string, company: string, location: string, postedAt?: number}>>}
    */
   async fetch(entry, ctx) {
+    // Every query stream this read walks (crawl below); a clean read reports them as jobs.readPlan.
+    const streamsRead = new Set();
+    const jobs = await (async () => {
     const ep = resolveEndpoint(entry);
     if (!ep) throw new Error(`workday: cannot derive CXS endpoint for ${entry.name}`);
     // Every request below (pages, keyword and facet queries, detail GETs, the dead-board check) shares the
@@ -1291,7 +1316,7 @@ export default {
      * Returns the facets alongside the jobs because the caller needs them to
      * decide whether this query was clamped and, if so, what to split it on.
      */
-    const runQuery = async (appliedFacets, searchText = '', prefetched = undefined) => {
+    const runQuery = async (appliedFacets, searchText = '', prefetched = undefined, streamKey = workdayStreamKey(searchText, appliedFacets)) => {
       pagesSpent++;
       // `prefetched` is the unfiltered page 0 the keyword path already read to
       // learn the board size; reusing it saves one request when the board turns
@@ -1322,7 +1347,7 @@ export default {
       // Only a query without search text can stop: Workday sorts the whole board and a facet slice newest
       // first, but a keyword query by relevance, where a stretch that happens to look ordered proves nothing
       // about the pages after it. The order is still checked, never assumed.
-      const knownStop = ctxCap === Infinity && !searchText ? createWorkdayEarlyStop(ctx) : null;
+      const knownStop = ctxCap === Infinity && !searchText ? createWorkdayEarlyStop(ctx, streamKey) : null;
       if (stopReason === STOP_REASON.COMPLETE && knownStop?.page(jobs)) stopReason = STOP_REASON.KNOWN_STOP;
       // Some tenants' CXS responses never include postedOn at all (e.g.
       // adventhealth, on every page). Early-stop can't apply then — there's
@@ -1398,7 +1423,10 @@ export default {
     const crawl = async (searchText, prefetched, baseFacets = {}) => {
       pagesSpent = 0;
       budgetExhausted = false;
-      const root = await runRoot(() => runQuery(baseFacets, searchText, prefetched));
+      // A facet-split slice is part of this stream: its rows are a subset of the stream's list.
+      const streamKey = workdayStreamKey(searchText, baseFacets);
+      streamsRead.add(streamKey);
+      const root = await runRoot(() => runQuery(baseFacets, searchText, prefetched, streamKey));
       const label = searchText ? `${entry.name} [searchText=${JSON.stringify(searchText)}]` : entry.name;
 
       // Set when the split ran out of depth, slices, or splittable facets with
@@ -1497,7 +1525,7 @@ export default {
             // tried. Same accounting as a slice that died mid-pagination.
             let sliceResult;
             try {
-              sliceResult = await runQuery(nextApplied, searchText);
+              sliceResult = await runQuery(nextApplied, searchText, undefined, streamKey);
             } catch (err) {
               const attempts = err.attempts ?? RETRY_POLICY.retries + 1;
               console.error(`⚠️  workday: ${label} slice ${facet.facetParameter}=${value.id} failed on its first page after ${attempts} attempts: ${err.message}`);
@@ -2070,5 +2098,10 @@ export default {
         }
       }
     }
+    })();
+    // The plan of a clean read: an incremental caller stores it with the read's watermark and passes it back as
+    // ctx.earlyStopStreams, so the next read stops early only on a stream this one read.
+    if (jobs?.collection) Object.defineProperty(jobs, 'readPlan', { value: { streams: [...streamsRead].sort() }, enumerable: false, configurable: true, writable: true });
+    return jobs;
   },
 };

@@ -466,11 +466,12 @@ test('whole board newest first: stops at a page of known listings older than the
   const make = dated((k) => (k < 30 ? 0 : Math.floor(k / 10)));
   const { ctx, calls } = makeCtx({ '': { total: 400, n: 400, make } });
   const known = (job) => Number(/(\d+)$/.exec(job.title)[1]) >= 30;
-  // Bound: one day ago; a page may stop once its newest row is more than the 2-day label jitter older (3 days).
-  const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: Date.now() - 1 * 86_400_000 });
-  // Page 2 (rows 40-59, 4-5 days old) is all known and older than that → stop there.
-  assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40]);
-  assert.equal(jobs.length, 60);
+  // Bound: one day ago; a page counts once every row is more than the 2-day label jitter older (3 days).
+  // The last complete read used the same stream (the whole board).
+  const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: Date.now() - 1 * 86_400_000, earlyStopStreams: [JSON.stringify(['', []])] });
+  // Pages 2 and 3 (rows 40-79, 4-7 days old) are all known and older than that: two in a row → stop there.
+  assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40, 60]);
+  assert.equal(jobs.length, 80);
   assert.equal(jobs.collection.status, 'early_stopped');
   assert.equal(jobs.boardTotal, undefined);
 });
@@ -513,8 +514,8 @@ test('"Posted Today" rows on later pages keep the same date, so the order holds 
   Date.now = () => (t += 5_000); // every read of the clock is 5 s later, as when pages arrive seconds apart
   try {
     const known = (job) => Number(/(\d+)$/.exec(job.title)[1]) >= 30;
-    const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: realNow() - 1 * 86_400_000 });
-    assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40]);
+    const jobs = await workday.fetch(ENTRY, { ...ctx, isKnownListing: known, earlyStopBeforeMs: realNow() - 1 * 86_400_000, earlyStopStreams: [JSON.stringify(['', []])] });
+    assert.deepEqual(calls.map((c) => c.offset), [0, 20, 40, 60]);
     assert.equal(jobs.collection.status, 'early_stopped');
   } finally { Date.now = realNow; }
 });
@@ -530,24 +531,32 @@ test('a keyword query never stops early, even when its pages look newest first',
 test('day-label jitter ("Yesterday" among "Today", 3 among 2 days) still stops; a row 3+ days out of order never does', async () => {
   const { createWorkdayEarlyStop } = mod;
   const now = Date.now();
+  const K = JSON.stringify(['', []]);
   const at = (days) => ({ postedAt: now - days * 86_400_000 });
-  const es = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true });
+  const ctxOf = () => ({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true, earlyStopStreams: [K] });
+  const es = createWorkdayEarlyStop(ctxOf(), K);
   assert.equal(es.page([at(0), at(1), at(0)]), false); // too new
   assert.equal(es.page([at(2), at(3), at(2)]), false); // newest 2 days: not older than bound - jitter (3 days)
-  assert.equal(es.page([at(4), at(5), at(4), {}]), true);
-  const broken = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true });
-  assert.equal(broken.page([at(9), at(9)]), true);
-  const broken2 = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: () => true });
+  assert.equal(es.page([at(4), at(5), at(4)]), false); // first old page
+  assert.equal(es.page([at(5), at(6), at(5)]), true); // second in a row
+  const undated = createWorkdayEarlyStop(ctxOf(), K);
+  assert.equal(undated.page([at(9), {}]), false, 'an undated row never counts as older');
+  assert.equal(undated.page([at(9), at(9)]), false);
+  const broken2 = createWorkdayEarlyStop(ctxOf(), K);
   assert.equal(broken2.page([at(9), at(5)]), false); // 4 days newer than a row above it: unordered for good
   assert.equal(broken2.page([at(10), at(11)]), false);
-  assert.equal(createWorkdayEarlyStop({ earlyStopBeforeMs: now }), null, 'no known-listing check, no early stop');
+  assert.equal(broken2.page([at(10), at(11)]), false);
+  assert.equal(createWorkdayEarlyStop({ earlyStopBeforeMs: now, earlyStopStreams: [K] }, K), null, 'no known-listing check, no early stop');
 });
 
 test('a page of known rows not yet older than the bound does not stop', async () => {
   const { createWorkdayEarlyStop } = mod;
   const now = Date.now();
-  const es = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: (j) => j.k });
-  assert.equal(es.page([{ postedAt: now - 5 * 86_400_000, k: true }, { postedAt: now - 5 * 86_400_000, k: false }]), false, 'one unknown row');
+  const K = JSON.stringify(['', []]);
+  const es = createWorkdayEarlyStop({ earlyStopBeforeMs: now - 86_400_000, isKnownListing: (j) => j.k, earlyStopStreams: [K] }, K);
+  const page = [{ postedAt: now - 5 * 86_400_000, k: true }, { postedAt: now - 5 * 86_400_000, k: false }];
+  assert.equal(es.page(page), false, 'one unknown row');
+  assert.equal(es.page(page), false, 'one unknown row');
 });
 
 // Codex review 2026-12-04: a whole-board read must not replace the filtered read when max_pages would cap it,
