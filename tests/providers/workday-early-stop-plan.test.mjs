@@ -150,3 +150,39 @@ test('a read cut short reports no plan', async () => {
     assert.equal(jobs.readPlan, undefined);
   } finally { console.error = orig; }
 });
+
+// Codex review 2026-12-04: an early stop anywhere in the read (a facet-split slice, the unlocated pass) makes the read
+// early_stopped, so the caller never takes it for a full read.
+test('a facet-split slice that stops early makes the whole read early_stopped', async () => {
+  const facets = [{ facetParameter: 'jobFamily', descriptor: 'Job Family', values: [
+    { descriptor: 'A', id: 'a', count: 1500 }, { descriptor: 'B', id: 'b', count: 1500 }] }];
+  const { ctx, calls } = makeCtx({
+    '': { n: 2000, facets, make: board(() => ({ age: 0 })) },
+    '|jobFamily=a': { n: 1500, facets, make: board(() => ({ age: 9 })), tag: 'a' },
+    '|jobFamily=b': { n: 1500, facets, make: board(() => ({ age: 9 })), tag: 'b' },
+  });
+  const known = (j) => !j.title.startsWith('all ');
+  const jobs = await workday.fetch({ ...ENTRY, max_pages: 101 }, { ...ctx, isKnownListing: known, earlyStopBeforeMs: Date.now() - DAY, earlyStopStreams: [WHOLE] });
+  assert.ok(calls.some((c) => c.appliedFacets?.jobFamily), 'the clamped board was split');
+  assert.ok(calls.filter((c) => c.appliedFacets?.jobFamily?.[0] === 'a').length < 75, 'slice a stopped early');
+  assert.equal(jobs.collection.status, 'early_stopped');
+});
+
+test('an unlocated pass that stops early makes the whole read early_stopped', async () => {
+  const facets = [{ facetParameter: 'locationCountry', descriptor: 'Country', values: [
+    { descriptor: 'United States', id: 'us', count: 30 }, { descriptor: 'Germany', id: 'de', count: 900 }] }];
+  const { ctx, calls } = makeCtx({
+    // The unfiltered board: known and old from row 0 (930 rows, 10 of them carry no country).
+    '': { n: 930, facets, make: board(() => ({ age: 9 })) },
+    '|locationCountry=us,de': { n: 920, facets, make: board(() => ({ age: 9 })) },
+    'intern|locationCountry=us': { n: 2, make: board(() => ({ age: 0 })), tag: 'usintern' },
+    // Broad unfiltered term: the unlocated pass reads the whole unfiltered board instead.
+    intern: { n: 1000, make: board(() => ({ age: 0 })), tag: 'allintern' },
+  });
+  const unlocated = workdayStreamKey('', {}, 'unlocated');
+  const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'], keyword_min_total: 0, facet: false, extra_query_max_pages: 100 },
+    { ...ctx, isKnownListing: (j) => !/intern/.test(j.title), earlyStopBeforeMs: Date.now() - DAY, earlyStopStreams: [unlocated] });
+  assert.ok(jobs.readPlan.streams.includes(unlocated), 'the unfiltered board was read as the unlocated pass');
+  assert.ok(calls.filter((c) => c.searchText === '' && !Object.keys(c.appliedFacets).length).length < 10, 'that pass stopped early');
+  assert.equal(jobs.collection.status, 'early_stopped');
+});

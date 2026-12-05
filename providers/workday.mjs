@@ -1252,6 +1252,9 @@ export default {
   async fetch(entry, ctx) {
     // Every query stream this read walks (crawl below); a clean read reports them as jobs.readPlan.
     const streamsRead = new Set();
+    // Queries that ended on an early stop anywhere in this read: a facet-split slice or the unlocated pass can stop
+    // while the root query and the main read report complete (Codex review 2026-12-04).
+    let knownStops = 0;
     const jobs = await (async () => {
     const ep = resolveEndpoint(entry);
     if (!ep) throw new Error(`workday: cannot derive CXS endpoint for ${entry.name}`);
@@ -1415,6 +1418,7 @@ export default {
         }
       }
 
+      if (stopReason === STOP_REASON.KNOWN_STOP) knownStops++;
       return { jobs, total, facets, stopReason, clamped };
     };
 
@@ -2104,6 +2108,9 @@ export default {
     })();
     // The plan of a clean read: an incremental caller stores it with the read's watermark and passes it back as
     // ctx.earlyStopStreams, so the next read stops early only on a stream this one read.
+    // A read with any early-stopped query is early_stopped, never complete: a caller's last full read moves only on
+    // a read that reached the end of every query.
+    if (jobs?.collection?.status === 'complete' && knownStops > 0) markCollection(jobs, 'early_stopped');
     if (jobs?.collection) Object.defineProperty(jobs, 'readPlan', { value: { streams: [...streamsRead].sort() }, enumerable: false, configurable: true, writable: true });
     return jobs;
   },
