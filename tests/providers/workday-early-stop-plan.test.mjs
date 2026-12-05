@@ -138,7 +138,7 @@ test('a keyword (relevance-sorted) query never stops early, even when its stream
   const jobs = await workday.fetch({ ...ENTRY, keywords: ['intern'] }, { ...ctx, isKnownListing: () => true, earlyStopBeforeMs: Date.now(), earlyStopStreams: streams });
   assert.equal(calls.filter((c) => c.searchText === 'intern').length, 5);
   assert.equal(jobs.collection.status, 'complete');
-  assert.deepEqual(jobs.readPlan.streams, [JSON.stringify(['intern', []])]);
+  assert.deepEqual(jobs.readPlan.streams, [JSON.stringify(['intern', []]), 'us-facet:none']);
 });
 
 test('a read cut short reports no plan', async () => {

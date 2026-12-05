@@ -302,6 +302,7 @@ test('board with unlocated postings: the student query runs once more unfiltered
   assert.deepEqual(jobs.readPlan.streams, [
     workdayStreamKey('', { [SF_PARAM]: [US_ID], workerSubType: ['int1'] }), workdayStreamKey('', { workerSubType: ['int1'] }, 'unlocated'),
     workdayStreamKey('intern', { [SF_PARAM]: [US_ID] }), workdayStreamKey('intern', {}, 'unlocated'),
+    'unlocated:yes', mod.workdayUsFacetMark(SF_PARAM, US_ID),
   ].sort());
   assert.notEqual(workdayStreamKey('', { workerSubType: ['int1'] }, 'unlocated'), workdayStreamKey('', { workerSubType: ['int1'] }));
   const after = workdayRequestStats();

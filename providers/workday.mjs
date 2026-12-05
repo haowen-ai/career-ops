@@ -322,6 +322,36 @@ export const WORKDAY_TWO_BLOCK_MARK = 'order:two-block';
 // offset ceiling) before reaching rows older than its bound, so the list was read with its full plan. A caller skips
 // the walk while the mark is in the stored plan; the next full read rewrites the plan without it.
 export const WORKDAY_WALK_TOO_LONG_MARK = 'order:walk-too-long';
+// Read-plan entries (not query streams) of what the US filter discovery learned: the board's US country value
+// (`us-facet:<facetParameter>=<value id>`, or WORKDAY_US_FACET_NONE_MARK when the board has none and is read whole)
+// and whether postings with no location exist (WORKDAY_UNLOCATED_YES_MARK / _NO_MARK, from the country probe). Every
+// read that runs the discovery records them. A nightly walk handed the stored plan (ctx.workdayIncremental.streams)
+// with a US value and an unlocated mark skips the unfiltered page 0 and the probe; a value that no longer answers
+// sends the walk back to discovery in the same read.
+export const WORKDAY_US_FACET_MARK_PREFIX = 'us-facet:';
+export const WORKDAY_US_FACET_NONE_MARK = 'us-facet:none';
+export const WORKDAY_UNLOCATED_YES_MARK = 'unlocated:yes';
+export const WORKDAY_UNLOCATED_NO_MARK = 'unlocated:no';
+/** The read-plan mark of a board's US country value. */
+export function workdayUsFacetMark(facetParameter, id) {
+  return `${WORKDAY_US_FACET_MARK_PREFIX}${facetParameter}=${id}`;
+}
+/**
+ * The recorded US value and unlocated answer from a stored read plan, or null when the plan lacks either mark, records
+ * no US value (us-facet:none) or is ambiguous. Returns { facetParameter, id, unlocated: boolean }.
+ * @param {unknown} streams
+ */
+export function recordedUsFacet(streams) {
+  if (!Array.isArray(streams)) return null;
+  const facets = streams.filter((s) => typeof s === 'string' && s.startsWith(WORKDAY_US_FACET_MARK_PREFIX) && s !== WORKDAY_US_FACET_NONE_MARK);
+  const yes = streams.includes(WORKDAY_UNLOCATED_YES_MARK);
+  const no = streams.includes(WORKDAY_UNLOCATED_NO_MARK);
+  if (facets.length !== 1 || yes === no || streams.includes(WORKDAY_US_FACET_NONE_MARK)) return null;
+  const body = facets[0].slice(WORKDAY_US_FACET_MARK_PREFIX.length);
+  const eq = body.indexOf('=');
+  if (eq <= 0 || eq === body.length - 1) return null;
+  return { facetParameter: body.slice(0, eq), id: body.slice(eq + 1), unlocated: yes };
+}
 /** Tracks one no-search-text stream in list order; `twoBlock` turns true at a dated row after an undated one. */
 function createOrderWatch() {
   let undatedSeen = false;
@@ -1286,6 +1316,8 @@ export default {
     let twoBlock = false;
     // Set when a nightly walk passed its limit and the list fell back to its full plan (WORKDAY_WALK_TOO_LONG_MARK).
     let walkTooLong = false;
+    // The US filter discovery marks of this read (WORKDAY_US_FACET_MARK_PREFIX ...), added to a clean read's plan.
+    const usMarks = new Set();
     const jobs = await (async () => {
     const ep = resolveEndpoint(entry);
     if (!ep) throw new Error(`workday: cannot derive CXS endpoint for ${entry.name}`);
@@ -1685,6 +1717,48 @@ export default {
       return out;
     };
     const incremental = ctxCap === Infinity && Number.isFinite(Number(ctx?.workdayIncremental?.beforeMs)) ? ctx.workdayIncremental : null;
+    /**
+     * The nightly walk on a recorded US value (recordedUsFacet): the US slice newest first from its own page 0, plus
+     * the unlocated walk over the whole board when the plan says the board has such postings. Returns { out } when
+     * the walk finished, { stale: true } when the value no longer answers (non-transient error, total 0, value gone
+     * from the response's facets) and { stale: false } when a walk could not finish (failed page or too long).
+     * @param {{ facetParameter: string, id: string, unlocated: boolean }} rec
+     */
+    async function walkRecordedUs(rec) {
+      const applied = { [rec.facetParameter]: [rec.id] };
+      let page0;
+      try {
+        page0 = await fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, applied) }, RETRY_POLICY);
+      } catch (err) {
+        const status = err?.status;
+        const stale = typeof status === 'number' && status >= 400 && status < 500 && status !== 429;
+        console.error(`ℹ️  workday: ${entry.name} recorded US filter ${rec.facetParameter}=${rec.id} failed (${err.message}); ${stale ? 'finding it again' : 'reading the full plan'}`);
+        return { stale };
+      }
+      const total = typeof page0?.total === 'number' ? page0.total : null;
+      if (!(total > 0) || !facetValueIds(page0?.facets, rec.facetParameter).includes(rec.id)) {
+        console.error(`ℹ️  workday: ${entry.name} recorded US filter ${rec.facetParameter}=${rec.id} no longer answers (total ${total ?? '?'}); finding it again`);
+        return { stale: true };
+      }
+      const main = await walkNewest(applied, page0);
+      const unlocated = main && rec.unlocated ? await walkNewest({}, undefined, (job) => job[UNLOCATED] === true) : null;
+      if (!main || (rec.unlocated && !unlocated)) {
+        console.error(`ℹ️  workday: ${entry.name} incremental walk could not finish${walkTooLong ? ` within ${walkLimit} postings` : ''}; reading the full plan`);
+        return { stale: false };
+      }
+      const stats = detailStats();
+      stats.usFacetBoards++;
+      if (rec.unlocated) stats.unlocatedBoards++;
+      usMarks.add(workdayUsFacetMark(rec.facetParameter, rec.id));
+      usMarks.add(rec.unlocated ? WORKDAY_UNLOCATED_YES_MARK : WORKDAY_UNLOCATED_NO_MARK);
+      const streams = [workdayStreamKey('', applied), ...(unlocated ? [workdayStreamKey('', {}, 'unlocated')] : [])];
+      const out = await finishIncremental([main, ...(unlocated ? [unlocated] : [])], streams, { boardTotal: total });
+      const usFacet = { name: rec.facetParameter, value: chooseUsCountryFacet(page0.facets)?.id === rec.id ? chooseUsCountryFacet(page0.facets).descriptor : rec.id,
+        count: total, unlocatedOnBoard: rec.unlocated ? null : 0, unlocatedFound: unlocated ? unlocated.rows.length : 0, recorded: true };
+      out.usFacet = usFacet;
+      out.keywordSearch = { ...out.keywordSearch, usFacet };
+      return { out };
+    }
     // How far a walk may go, in rows of the walked stream (ctx.workdayIncremental.maxPostings, capped at the offset
     // ceiling). Every list is walked whatever its size (newest first even at 4000+ postings, PACS Group 2026-12-04);
     // only a list that adds more than this between reads (O'Reilly, Dollar Tree, CVS, ...: hundreds a day) stops
@@ -1695,6 +1769,17 @@ export default {
     const keywords = ctxCap === Infinity ? resolveKeywords(entry) : [];
     if (keywords.length > 0) {
       const minTotal = resolveKeywordMinTotal(entry);
+      // A nightly walk whose stored plan records the board's US value and its unlocated answer starts on the US
+      // slice: no unfiltered page 0, no country probe. A value that no longer answers (a 4xx, total 0, or the value
+      // missing from the response's facets) sends the read to the discovery below, which walks and records fresh
+      // marks; a walk that fails or runs too long reads the full plan after the discovery, as the walk below does.
+      const recorded = incremental && usFacetEnabled(entry) ? recordedUsFacet(incremental.streams) : null;
+      let walkDone = false;
+      if (recorded) {
+        const outcome = await walkRecordedUs(recorded);
+        if (outcome.out) return outcome.out;
+        walkDone = !outcome.stale;
+      }
       // Learn the board size from the unfiltered page 0 (reported in the
       // keywordSearch marker even when no threshold is set).
       const firstPage = await runRoot(() => fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}) }, RETRY_POLICY));
@@ -1735,10 +1820,16 @@ export default {
         if (unlocatedOnBoard > 0) stats.unlocatedBoards++;
         console.error(`ℹ️  workday: ${entry.name} US filter ${us.facetParameter}=${JSON.stringify(us.descriptor)} (${us.count ?? '?'} of ${firstPage?.total ?? '?'} jobs, ${unlocatedOnBoard} without a location)`);
       } else stats.usFacetAbsent++;
+      // What the discovery learned, for the next nightly walk (a failed probe records no unlocated answer, so that
+      // walk runs the discovery again).
+      if (us) {
+        usMarks.add(workdayUsFacetMark(us.facetParameter, us.id));
+        if (!probeFailed) usMarks.add(unlocatedOnBoard > 0 ? WORKDAY_UNLOCATED_YES_MARK : WORKDAY_UNLOCATED_NO_MARK);
+      } else if (usFacetEnabled(entry)) usMarks.add(WORKDAY_US_FACET_NONE_MARK);
       // Nightly incremental read: the US slice (or the whole board) newest first, plus the unlocated postings from
       // the whole board when the board has any. The student facet and keyword passes run only on full-read nights.
       // A walk that passes walkLimit stops there and the full plan runs (see walkNewest).
-      if (incremental) {
+      if (incremental && !walkDone) {
         const main = await walkNewest(baseFacets, us ? undefined : firstPage);
         const unlocated = main && us && unlocatedOnBoard > 0 ? await walkNewest({}, firstPage, (job) => job[UNLOCATED] === true) : null;
         if (main && (!us || unlocatedOnBoard === 0 || unlocated)) {
@@ -2251,6 +2342,7 @@ export default {
     if (jobs?.collection?.status === 'complete' && knownStops > 0) markCollection(jobs, 'early_stopped');
     if (twoBlock) streamsRead.add(WORKDAY_TWO_BLOCK_MARK);
     if (walkTooLong) streamsRead.add(WORKDAY_WALK_TOO_LONG_MARK);
+    for (const usMark of usMarks) streamsRead.add(usMark);
     if (jobs?.collection) Object.defineProperty(jobs, 'readPlan', { value: { streams: [...streamsRead].sort() }, enumerable: false, configurable: true, writable: true });
     return jobs;
   },

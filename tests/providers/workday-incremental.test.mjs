@@ -79,7 +79,7 @@ test('pinned old row above the Today block: the walk keeps going through the new
   assert.equal(searchesOrFacets(calls).length, 0, 'no keyword or student-facet query on an incremental night');
   for (let k = 1; k <= 25; k++) assert.ok(jobs.some((j) => rowNo(j) === k), `new row ${k} read`);
   assert.equal(jobs.collection.status, 'early_stopped');
-  assert.deepEqual(jobs.readPlan, { streams: [usStream] });
+  assert.deepEqual(jobs.readPlan, { streams: [usStream, 'unlocated:no', 'us-facet:locationCountry=us'] });
   assert.equal(jobs.keywordSearch.mode, 'incremental');
 });
 
@@ -113,7 +113,7 @@ test('postings with no location: the whole board is walked newest first and only
   assert.ok(jobs.some((j) => j.title === 'Remote analyst'));
   assert.ok(!jobs.some((j) => rowNo(j) === 2), 'a located non-US row from the whole board is not added');
   assert.equal(jobs.collection.status, 'early_stopped');
-  assert.deepEqual(jobs.readPlan.streams, [usStream, workdayStreamKey('', {}, 'unlocated')].sort());
+  assert.deepEqual(jobs.readPlan.streams, [usStream, workdayStreamKey('', {}, 'unlocated'), 'unlocated:yes', 'us-facet:locationCountry=us'].sort());
   assert.equal(searchesOrFacets(calls).length, 0);
 });
 
@@ -222,4 +222,131 @@ test('maxPostings counts rows, not pages: a walk that ends past it mid-page is m
   const o = incr(ok.ctx, 2, 1);
   const walked = await workday.fetch(ENTRY, { ...o, workdayIncremental: { ...o.workdayIncremental, maxPostings: 40 } });
   assert.equal(walked.keywordSearch.mode, 'incremental', 'two pages = 40 rows fit a limit of 40');
+});
+
+// Read-plan marks of what the US filter discovery learns (unfiltered page 0 for the country facet, then a country
+// probe for postings with no location): every read records them, and a nightly walk handed the stored plan
+// (ctx.workdayIncremental.streams) walks the recorded US slice directly, saving both requests.
+const US_MARK = `us-facet:${COUNTRY}=us`;
+const isUnfiltered0 = (c) => !c.searchText && Object.keys(c.appliedFacets ?? {}).length === 0 && c.offset === 0;
+const isProbe = (c) => !c.searchText && (c.appliedFacets?.[COUNTRY] ?? []).length > 1;
+const withPlan = (ctx, streams, beforeDays = 2) => {
+  const base = incr(ctx, beforeDays);
+  return { ...base, workdayIncremental: { ...base.workdayIncremental, streams } };
+};
+const caRows = (n, age = 9) => Array.from({ length: n }, () => ({ age, us: false, located: true }));
+
+test('mark constants', () => {
+  assert.equal(mod.WORKDAY_US_FACET_NONE_MARK, 'us-facet:none');
+  assert.equal(mod.WORKDAY_UNLOCATED_YES_MARK, 'unlocated:yes');
+  assert.equal(mod.WORKDAY_UNLOCATED_NO_MARK, 'unlocated:no');
+  assert.equal(mod.workdayUsFacetMark(COUNTRY, 'us'), US_MARK);
+});
+
+test('recorded marks: the walk sends no unfiltered page 0 and no country probe, only the US walk pages', async () => {
+  const rows = [...Array.from({ length: 22 }, () => usRow(0)), ...Array.from({ length: 200 }, () => usRow(7)), ...caRows(5)];
+  const plain = makeBoard(rows);
+  const before = await workday.fetch(ENTRY, incr(plain.ctx));
+  assert.equal(before.keywordSearch.mode, 'incremental');
+  assert.equal(plain.calls.length, 6, 'without marks: page 0, probe, 4 US pages');
+  const cached = makeBoard(rows);
+  const jobs = await workday.fetch(ENTRY, withPlan(cached.ctx, [usStream, US_MARK, 'unlocated:no']));
+  assert.equal(jobs.keywordSearch.mode, 'incremental');
+  assert.equal(jobs.collection.status, 'early_stopped');
+  assert.equal(cached.calls.filter(isUnfiltered0).length, 0);
+  assert.equal(cached.calls.filter(isProbe).length, 0);
+  assert.deepEqual(cached.calls.map((c) => c.offset), [0, 20, 40, 60]);
+  assert.ok(cached.calls.every((c) => c.appliedFacets?.[COUNTRY]?.join() === 'us'));
+  assert.equal(jobs.length, 80);
+  assert.deepEqual(jobs.readPlan.streams, [usStream, US_MARK, 'unlocated:no'].sort(), 'same marks re-emitted');
+});
+
+test('unlocated:no skips the unlocated walk; unlocated:yes runs it without the probe', async () => {
+  const rows = [usRow(0), { age: 0, us: false, located: false, title: 'Remote analyst' }, ...caRows(3),
+    ...Array.from({ length: 80 }, (_, i) => (i % 2 ? usRow(8) : { age: 8, us: false, located: false }))];
+  const no = makeBoard(rows);
+  const skipped = await workday.fetch(ENTRY, withPlan(no.ctx, [usStream, US_MARK, 'unlocated:no']));
+  assert.ok(!skipped.some((j) => j.title === 'Remote analyst'));
+  assert.ok(no.calls.every((c) => c.appliedFacets?.[COUNTRY]?.join() === 'us'), 'no unfiltered request at all');
+  assert.deepEqual(skipped.readPlan.streams, [usStream, US_MARK, 'unlocated:no'].sort());
+  const yes = makeBoard(rows);
+  const walked = await workday.fetch(ENTRY, withPlan(yes.ctx, [usStream, US_MARK, 'unlocated:yes']));
+  assert.ok(walked.some((j) => j.title === 'Remote analyst'));
+  assert.equal(yes.calls.filter(isProbe).length, 0);
+  assert.equal(yes.calls.filter(isUnfiltered0).length, 1, 'the unlocated walk reads its own page 0');
+  assert.deepEqual(walked.readPlan.streams, [usStream, workdayStreamKey('', {}, 'unlocated'), US_MARK, 'unlocated:yes'].sort());
+});
+
+test('a stale recorded facet (value gone, total 0, or a 4xx) falls back to discovery in the same run and records fresh marks', async () => {
+  const rows = [...Array.from({ length: 22 }, () => usRow(0)), ...Array.from({ length: 200 }, () => usRow(7)), ...caRows(5)];
+  const stalePlan = [workdayStreamKey('', { [COUNTRY]: ['gone'] }), `us-facet:${COUNTRY}=gone`, 'unlocated:no'];
+  // Value id no longer listed in the response's facets (the mock answers a non-US slice for it).
+  const gone = makeBoard(rows);
+  const a = await workday.fetch(ENTRY, withPlan(gone.ctx, stalePlan));
+  assert.equal(a.keywordSearch.mode, 'incremental');
+  assert.equal(gone.calls.filter(isUnfiltered0).length, 1, 'discovery reads page 0');
+  assert.equal(gone.calls.filter(isProbe).length, 1, 'and probes');
+  assert.deepEqual(a.readPlan.streams, [usStream, US_MARK, 'unlocated:no'].sort());
+  assert.equal(a.length, 80);
+  // A 400 for the recorded value.
+  const bad = makeBoard(rows);
+  const badCtx = { ...bad.ctx, fetchJson: async (url, opts) => {
+    if (opts?.body && JSON.parse(opts.body).appliedFacets?.[COUNTRY]?.includes('gone')) { const err = new Error('HTTP 400'); err.status = 400; throw err; }
+    return bad.ctx.fetchJson(url, opts);
+  } };
+  const b = await workday.fetch(ENTRY, withPlan(badCtx, stalePlan));
+  assert.equal(b.keywordSearch.mode, 'incremental');
+  assert.deepEqual(b.readPlan.streams, [usStream, US_MARK, 'unlocated:no'].sort());
+  // Total 0 for the recorded value (still listed).
+  const empty = makeBoard(rows);
+  const emptyCtx = { ...empty.ctx, fetchJson: async (url, opts) => {
+    const r = await empty.ctx.fetchJson(url, opts);
+    if (opts?.body && JSON.parse(opts.body).appliedFacets?.[COUNTRY]?.join() === 'us' && empty.calls.length === 1) { r.total = 0; r.jobPostings = []; }
+    return r;
+  } };
+  const c = await workday.fetch(ENTRY, withPlan(emptyCtx, [usStream, US_MARK, 'unlocated:no']));
+  assert.equal(c.keywordSearch.mode, 'incremental');
+  assert.equal(empty.calls.filter(isUnfiltered0).length, 1, 'total 0 sends the read to discovery');
+  assert.equal(c.length, 80);
+});
+
+test('a walk without marks records them; a board without a US facet records us-facet:none', async () => {
+  const rows = [usRow(0), { age: 0, us: false, located: false }, ...caRows(3), ...Array.from({ length: 60 }, () => usRow(8))];
+  const { ctx } = makeBoard(rows);
+  const jobs = await workday.fetch(ENTRY, incr(ctx));
+  assert.equal(jobs.keywordSearch.mode, 'incremental');
+  assert.ok(jobs.readPlan.streams.includes(US_MARK));
+  assert.ok(jobs.readPlan.streams.includes('unlocated:yes'));
+  const clean = makeBoard([usRow(0), ...caRows(3), ...Array.from({ length: 60 }, () => usRow(8))]);
+  const walked = await workday.fetch(ENTRY, incr(clean.ctx));
+  assert.ok(walked.readPlan.streams.includes('unlocated:no'));
+  const flat = makeBoard(Array.from({ length: 60 }, (_, i) => usRow(i < 5 ? 0 : 8)));
+  const flatCtx = { ...flat.ctx, fetchJson: async (url, opts) => { const r = await flat.ctx.fetchJson(url, opts); if (r?.facets) r.facets = r.facets.filter((f) => f.facetParameter !== COUNTRY); return r; } };
+  const whole = await workday.fetch(ENTRY, incr(flatCtx));
+  assert.deepEqual(whole.readPlan.streams, [workdayStreamKey('', {}), mod.WORKDAY_US_FACET_NONE_MARK].sort());
+  // A recorded us-facet:none goes through discovery (page 0 is the walk's own page 0: nothing to save).
+  const again = makeBoard(Array.from({ length: 60 }, (_, i) => usRow(i < 5 ? 0 : 8)));
+  const againCtx = { ...again.ctx, fetchJson: async (url, opts) => { const r = await again.ctx.fetchJson(url, opts); if (r?.facets) r.facets = r.facets.filter((f) => f.facetParameter !== COUNTRY); return r; } };
+  const second = await workday.fetch(ENTRY, withPlan(againCtx, whole.readPlan.streams));
+  assert.deepEqual(second.readPlan.streams, whole.readPlan.streams);
+  assert.deepEqual(again.calls.map((c) => c.offset), [0, 20, 40]);
+});
+
+test('the full read records the marks', async () => {
+  const rows = [usRow(0, { intern: true }), { age: 0, us: false, located: false }, ...caRows(3), ...Array.from({ length: 30 }, () => usRow(8))];
+  const { ctx } = makeBoard(rows);
+  const full = await workday.fetch(ENTRY, ctx);
+  assert.equal(full.collection.status, 'complete');
+  assert.ok(full.readPlan.streams.includes(US_MARK));
+  assert.ok(full.readPlan.streams.includes('unlocated:yes'));
+  const clean = makeBoard([usRow(0, { intern: true }), ...caRows(3), ...Array.from({ length: 30 }, () => usRow(8))]);
+  const fullClean = await workday.fetch(ENTRY, clean.ctx);
+  assert.ok(fullClean.readPlan.streams.includes('unlocated:no'));
+  // A walk that passes maxPostings falls back to the full plan: discovery runs there and records the marks too.
+  const big = makeBoard([...Array.from({ length: 700 }, () => usRow(0)), ...Array.from({ length: 300 }, () => usRow(9, { intern: true }))]);
+  const b = withPlan(big.ctx, [usStream, US_MARK, 'unlocated:no']);
+  const fell = await workday.fetch(ENTRY, { ...b, workdayIncremental: { ...b.workdayIncremental, maxPostings: 600 } });
+  assert.notEqual(fell.keywordSearch?.mode, 'incremental');
+  assert.ok(fell.readPlan.streams.includes(mod.WORKDAY_WALK_TOO_LONG_MARK));
+  assert.ok(fell.readPlan.streams.includes(US_MARK));
 });
