@@ -173,3 +173,13 @@ test('a dated block after the undated rows marks the read plan (order:two-block)
   const { ctx: c3 } = makeBoard([...Array.from({ length: 30 }, () => usRow(3)), ...Array.from({ length: 30 }, () => usRow(null))]);
   assert.ok(!(await workday.fetch(ENTRY, c3)).readPlan.streams.includes(mod.WORKDAY_TWO_BLOCK_MARK), 'an ordinary list is not marked');
 });
+
+test('a list of 2000+ postings keeps its full plan without walking first', async () => {
+  const rows = Array.from({ length: 2100 }, (_, i) => usRow(i < 30 ? 0 : 9, i % 100 === 0 ? { intern: true, title: 'Ops Intern' } : {}));
+  const { ctx, calls } = makeBoard(rows);
+  const jobs = await workday.fetch({ ...ENTRY, max_pages: 200 }, incr(ctx));
+  const usWalk = calls.filter((c) => !c.searchText && c.appliedFacets?.[COUNTRY]?.length === 1 && !c.appliedFacets?.[STUDENT]);
+  assert.ok(usWalk.length <= 1, `no US walk before the full plan (${usWalk.length} US pages)`);
+  assert.ok(searchesOrFacets(calls).length > 0);
+  assert.notEqual(jobs.keywordSearch?.mode, 'incremental');
+});

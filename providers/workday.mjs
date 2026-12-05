@@ -1720,7 +1720,11 @@ export default {
       } else stats.usFacetAbsent++;
       // Nightly incremental read: the US slice (or the whole board) newest first, plus the unlocated postings from
       // the whole board when the board has any. The student facet and keyword passes run only on full-read nights.
-      if (incremental) {
+      // A list at or over the offset ceiling (O'Reilly, Dollar Tree, CVS, ...: hundreds of new postings a day) could
+      // not finish a walk under it; it keeps its full plan instead of walking up to the ceiling first.
+      if (incremental && Number.isInteger(boardTotal) && boardTotal >= WORKDAY_OFFSET_CEILING) {
+        console.error(`ℹ️  workday: ${entry.name} has ${boardTotal} postings, over the walk limit; reading the full plan`);
+      } else if (incremental) {
         const main = await walkNewest(baseFacets, us ? undefined : firstPage);
         const unlocated = main && us && unlocatedOnBoard > 0 ? await walkNewest({}, firstPage, (job) => job[UNLOCATED] === true) : null;
         if (main && (!us || unlocatedOnBoard === 0 || unlocated)) {
@@ -1939,7 +1943,8 @@ export default {
     }
     if (incremental) {
       const page0 = await runRoot(() => fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}) }, RETRY_POLICY));
-      const main = await walkNewest({}, page0);
+      const size = Math.max(typeof page0?.total === 'number' ? page0.total : 0, trueTotalFromFacets(Array.isArray(page0?.facets) ? page0.facets : []) ?? 0);
+      const main = size >= WORKDAY_OFFSET_CEILING ? null : await walkNewest({}, page0);
       if (main) return finishIncremental([main], [workdayStreamKey('', {})]);
       return finishFull(await crawl('', page0));
     }
