@@ -66,6 +66,10 @@ test("redirect:'error' on a 3xx rejects as a refused redirect; 'manual' returns 
   const { server, base } = await serve((req, res) => { res.statusCode = 302; res.setHeader('location', '/elsewhere'); res.end(); });
   try {
     await assert.rejects(nodeHttpsFetch(base, { redirect: 'error' }), (err) => isRefusedRedirectError(err));
+    // The message names the refused redirect, its status and where it pointed (wd1 outage page, 2026-12-05): the
+    // caller stores only err.message, and a bare "fetch failed" said nothing.
+    await assert.rejects(nodeHttpsFetch(base, { redirect: 'error' }), (err) => /unexpected redirect/.test(err.message)
+      && /\b302\b/.test(err.message) && err.message.includes('/elsewhere'));
     const res = await nodeHttpsFetch(base, { redirect: 'manual' });
     assert.equal(res.status, 302);
     assert.equal(res.headers.get('location'), '/elsewhere');
@@ -83,7 +87,8 @@ test('abort rejects and a refused connection is a TypeError with a cause code', 
   const { server: s2, base: b2 } = await serve(() => {});
   s2.close();
   await new Promise((r) => s2.on('close', r));
-  await assert.rejects(nodeHttpsFetch(b2), (err) => err instanceof TypeError && typeof err.cause?.code === 'string');
+  await assert.rejects(nodeHttpsFetch(b2), (err) => err instanceof TypeError && typeof err.cause?.code === 'string'
+    && err.message.includes(err.cause.code));
 });
 
 test('workday asks for the node:https transport on its CXS POST', async () => {

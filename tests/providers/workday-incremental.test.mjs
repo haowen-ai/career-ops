@@ -167,7 +167,8 @@ test('a dated block after the undated rows marks the read plan (order:two-block)
   assert.ok(full.some((j) => j.title === 'Fresh Intern'));
   const { ctx: c2 } = makeBoard([...Array.from({ length: 30 }, () => usRow(0)), ...Array.from({ length: 5 }, () => usRow(null)), usRow(0),
     ...Array.from({ length: 80 }, () => usRow(9))]);
-  const walked = await workday.fetch(ENTRY, incr(c2));
+  // One confirm page: page 0 (30 dated rows) could end a quiet night's walk before the undated block on page 1.
+  const walked = await workday.fetch(ENTRY, incr(c2, 2, 1));
   assert.equal(walked.keywordSearch.mode, 'incremental');
   assert.ok(walked.readPlan.streams.includes(mod.WORKDAY_TWO_BLOCK_MARK), 'a walk that sees it marks the list too');
   const { ctx: c3 } = makeBoard([...Array.from({ length: 30 }, () => usRow(3)), ...Array.from({ length: 30 }, () => usRow(null))]);
@@ -232,6 +233,10 @@ const isUnfiltered0 = (c) => !c.searchText && Object.keys(c.appliedFacets ?? {})
 const isProbe = (c) => !c.searchText && (c.appliedFacets?.[COUNTRY] ?? []).length > 1;
 const withPlan = (ctx, streams, beforeDays = 2) => {
   const base = incr(ctx, beforeDays);
+  return { ...base, workdayIncremental: { ...base.workdayIncremental, streams } };
+};
+const withPlanConfirm = (ctx, streams, confirmPages) => {
+  const base = incr(ctx, 2, confirmPages);
   return { ...base, workdayIncremental: { ...base.workdayIncremental, streams } };
 };
 const caRows = (n, age = 9) => Array.from({ length: n }, () => ({ age, us: false, located: true }));
@@ -349,4 +354,82 @@ test('the full read records the marks', async () => {
   assert.notEqual(fell.keywordSearch?.mode, 'incremental');
   assert.ok(fell.readPlan.streams.includes(mod.WORKDAY_WALK_TOO_LONG_MARK));
   assert.ok(fell.readPlan.streams.includes(US_MARK));
+});
+
+// order:two-block scope (live diagnosis 2026-12-05: 92 lists marked after one walk night). A list counts as two-block
+// only when a walk could stop before its undated block: the first undated row of the stream sits on a page index of at
+// least confirmPages (a walk stops only after confirmPages old pages in a row, all dated).
+const TWO_BLOCK = 'order:two-block';
+const stored = (ctx, streams, confirmPages = 1) => ({ ...ctx, workdayStoredPlan: { streams, confirmPages } });
+
+test('two-block scope: an undated row on page 0 (Aptiv) never marks the list, on a walk or a full read', async () => {
+  const rows = [...Array.from({ length: 5 }, () => usRow(0)), ...Array.from({ length: 3 }, () => usRow(null)),
+    ...Array.from({ length: 12 }, () => usRow(1)), ...Array.from({ length: 80 }, () => usRow(9))];
+  const walk = makeBoard(rows);
+  const walked = await workday.fetch(ENTRY, incr(walk.ctx, 2, 1));
+  assert.equal(walked.keywordSearch.mode, 'incremental');
+  assert.ok(!walked.readPlan.streams.includes(TWO_BLOCK), 'walk: no mark');
+  const full = makeBoard(rows);
+  const read = await workday.fetch({ ...ENTRY, keywords: [] }, stored(full.ctx, [usStream], 1));
+  assert.ok(!read.readPlan.streams.includes(TWO_BLOCK), 'full read: no mark');
+});
+
+test('two-block scope: page 0 fully dated (Bank of America, 31 dated rows), then undated, then dated marks the list with confirmPages 1', async () => {
+  const rows = [...Array.from({ length: 31 }, () => usRow(0)), ...Array.from({ length: 10 }, () => usRow(null)),
+    ...Array.from({ length: 5 }, () => usRow(0)), ...Array.from({ length: 80 }, () => usRow(9))];
+  const walk = makeBoard(rows);
+  const walked = await workday.fetch(ENTRY, incr(walk.ctx, 2, 1));
+  assert.equal(walked.keywordSearch.mode, 'incremental');
+  assert.ok(walked.readPlan.streams.includes(TWO_BLOCK), 'walk with confirmPages 1: marked');
+  const full = makeBoard(rows);
+  assert.ok((await workday.fetch({ ...ENTRY, keywords: [] }, stored(full.ctx, [usStream], 1))).readPlan.streams.includes(TWO_BLOCK), 'full read: marked');
+  // With two confirm pages the walk needs pages 0 and 1 old; page 1 holds the undated rows, so it never stops before them.
+  const walk2 = makeBoard(rows);
+  assert.ok(!(await workday.fetch(ENTRY, incr(walk2.ctx, 2, 2))).readPlan.streams.includes(TWO_BLOCK), 'walk with confirmPages 2: no mark');
+  const full2 = makeBoard(rows);
+  assert.ok(!(await workday.fetch({ ...ENTRY, keywords: [] }, stored(full2.ctx, [usStream], 2))).readPlan.streams.includes(TWO_BLOCK), 'full read with confirmPages 2: no mark');
+});
+
+test('two-block scope: the unlocated walk over the unfiltered board follows the same rule', async () => {
+  // The US slice is dated throughout; only the unfiltered board (walked for postings with no location) has undated rows.
+  const board = (undatedAt) => {
+    const rows = [];
+    for (let i = 0; i < 20; i++) rows.push(i % 2 ? usRow(0) : { age: 0, us: false, located: false });
+    const undated = Array.from({ length: 20 }, () => ({ age: null, us: false, located: true }));
+    rows.splice(undatedAt, 0, ...undated);
+    for (let i = 0; i < 20; i++) rows.push(i % 2 ? usRow(0) : { age: 0, us: false, located: false });
+    for (let i = 0; i < 80; i++) rows.push(i % 2 ? usRow(9) : { age: 9, us: false, located: false });
+    return makeBoard(rows);
+  };
+  const plan = [usStream, workdayStreamKey('', {}, 'unlocated'), US_MARK, 'unlocated:yes'];
+  const onPage1 = board(20);
+  const marked = await workday.fetch(ENTRY, withPlanConfirm(onPage1.ctx, plan, 1));
+  assert.equal(marked.keywordSearch.mode, 'incremental');
+  assert.ok(marked.readPlan.streams.includes(TWO_BLOCK), 'undated block on page 1 of the unfiltered board: marked');
+  const onPage0 = board(5);
+  const clean = await workday.fetch(ENTRY, withPlanConfirm(onPage0.ctx, plan, 1));
+  assert.equal(clean.keywordSearch.mode, 'incremental');
+  assert.ok(!clean.readPlan.streams.includes(TWO_BLOCK), 'undated rows on page 0 of the unfiltered board: no mark');
+});
+
+test('two-block scope: a full read that re-checks no stream carries a received mark forward; one that re-checks it drops it', async () => {
+  // A large board read through its keyword queries only (no facet, no postings without a location): no stream
+  // without search text is read, so the order is not checked and the stored mark stays.
+  const big = [usRow(0, { title: 'Data Intern' }), ...Array.from({ length: 400 }, () => usRow(9))];
+  const keywordOnly = { ...ENTRY, facet: false };
+  const plan = [usStream, US_MARK, 'unlocated:no', TWO_BLOCK];
+  const a = makeBoard(big);
+  const kept = await workday.fetch(keywordOnly, stored(a.ctx, plan));
+  assert.equal(kept.keywordSearch.mode, 'keywords');
+  assert.equal(a.calls.filter((c) => !c.searchText && c.offset > 0).length, 0, 'no stream without search text was paged');
+  assert.ok(kept.readPlan.streams.includes(TWO_BLOCK), 'mark carried forward');
+  const b = makeBoard(big);
+  assert.ok(!(await workday.fetch(keywordOnly, stored(b.ctx, plan.filter((s) => s !== TWO_BLOCK)))).readPlan.streams.includes(TWO_BLOCK), 'no mark received, none added');
+  // A small board read whole checks the US slice to its end; dated throughout, the mark is dropped.
+  const c = makeBoard(Array.from({ length: 30 }, () => usRow(3)));
+  assert.ok(!(await workday.fetch(ENTRY, stored(c.ctx, plan))).readPlan.streams.includes(TWO_BLOCK), 'stream re-checked and clean: mark dropped');
+  // A stored plan that lists no stream without search text says nothing about where the mark came from: kept.
+  const d = makeBoard(Array.from({ length: 30 }, () => usRow(3)));
+  const keywordPlan = [workdayStreamKey('intern', { [COUNTRY]: ['us'] }), US_MARK, 'unlocated:no', TWO_BLOCK];
+  assert.ok((await workday.fetch(ENTRY, stored(d.ctx, keywordPlan))).readPlan.streams.includes(TWO_BLOCK), 'no planned stream to re-check: mark kept');
 });

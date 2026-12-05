@@ -56,7 +56,12 @@ export function nodeHttpsFetch(url, init = {}) {
         // is cleared. 304 is not a redirect: it reaches acceptNotModified.
         res.destroy();
         req.destroy();
-        reject(new TypeError('fetch failed', { cause: new Error(REDIRECT_REFUSAL_CAUSE_MESSAGE) }));
+        // The message says which redirect was refused: a caller that stores only err.message (career-journal's
+        // run_sources detail) otherwise shows a bare "fetch failed" (wd1 lists sent to the outage page, 2026-12-05).
+        // The cause keeps its exact text: isRefusedRedirectError() matches on it.
+        const location = String(res.headers.location ?? '').slice(0, 300);
+        reject(new TypeError(`fetch failed: ${REDIRECT_REFUSAL_CAUSE_MESSAGE} (HTTP ${status}${location ? ` to ${location}` : ''})`,
+          { cause: new Error(REDIRECT_REFUSAL_CAUSE_MESSAGE) }));
         return;
       }
       const resHeaders = new Headers();
@@ -97,7 +102,7 @@ export function nodeHttpsFetch(url, init = {}) {
       // the socket/DNS error (fetchInContext inspects err.cause.code), and an
       // abort rejects with the signal's reason.
       if (signal?.aborted) { reject(signal.reason ?? err); return; }
-      reject(new TypeError('fetch failed', { cause: err }));
+      reject(new TypeError(`fetch failed: ${err?.code || err?.message || 'transport error'}`, { cause: err }));
     });
     if (body != null) req.write(body);
     req.end();

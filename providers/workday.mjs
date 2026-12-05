@@ -315,7 +315,9 @@ const EARLY_STOP_CONFIRM_PAGES = 2;
  * The read-plan mark of a list whose no-search-text order has a dated block after its undated ("Posted 30+ Days
  * Ago") rows: BeOne Medicines, Solventum, 3M, POOLCORP, Haemonetics and PBF Energy list dated rows, then the 30+
  * rows, then a second newest-first block from Today (career-journal replay 2026-12-04). A nightly walk that stops in
- * the first block would never reach the second, so career-journal reads a list with this mark in full.
+ * the first block would never reach the second, so career-journal reads a list with this mark in full. Only a list
+ * whose undated rows start at or after the walk's confirm pages is marked (createOrderWatch), and a read that does not
+ * check the order of the stored plan's streams carries a received mark forward.
  */
 export const WORKDAY_TWO_BLOCK_MARK = 'order:two-block';
 // Read-plan entry (not a query stream): tonight's newest-first walk passed ctx.workdayIncremental.maxPostings (or the
@@ -352,20 +354,40 @@ export function recordedUsFacet(streams) {
   if (eq <= 0 || eq === body.length - 1) return null;
   return { facetParameter: body.slice(0, eq), id: body.slice(eq + 1), unlocated: yes };
 }
-/** Tracks one no-search-text stream in list order; `twoBlock` turns true at a dated row after an undated one. */
-function createOrderWatch() {
-  let undatedSeen = false;
+/**
+ * Tracks one no-search-text stream in list order, a page per call. `twoBlock` turns true at a dated row after an
+ * undated one, but only when the stream's first undated row sits on a page index of at least `confirmPages`: a walk
+ * stops only after that many old pages in a row, all of them dated, so a list whose undated rows start earlier is
+ * always read through them (Aptiv: undated rows on page 0). Bank of America (31 dated rows, then the 30+ block, then
+ * dated rows) is the case that counts with one confirm page: a quiet night stops on page 0 and never reaches the
+ * second block. Live diagnosis 2026-12-05: without the page rule 92 lists were marked after one walk night.
+ * @param {number} confirmPages
+ */
+function createOrderWatch(confirmPages) {
+  let pageIndex = 0;
+  let firstUndatedPage = null;
   const watch = {
     twoBlock: false,
     /** @param {Array<{postedAt?: number}>} jobs */
     page(jobs) {
       for (const job of jobs) {
-        if (typeof job?.postedAt !== 'number') undatedSeen = true;
-        else if (undatedSeen) watch.twoBlock = true;
+        if (typeof job?.postedAt !== 'number') firstUndatedPage ??= pageIndex;
+        else if (firstUndatedPage !== null && firstUndatedPage >= confirmPages) watch.twoBlock = true;
       }
+      pageIndex++;
     },
   };
   return watch;
+}
+/** True for a stored read-plan entry that is a query stream without search text (workdayStreamKey). */
+function isNoSearchTextStream(key) {
+  if (typeof key !== 'string' || !key.startsWith('[')) return false;
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) && parsed[0] === '';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1314,6 +1336,16 @@ export default {
     let knownStops = 0;
     // Set when any no-search-text stream read here shows a dated block after undated rows (WORKDAY_TWO_BLOCK_MARK).
     let twoBlock = false;
+    // The list's stored read plan: a walk gets it in ctx.workdayIncremental.streams, any other read of a list with a
+    // nightly walk in ctx.workdayStoredPlan = { streams, confirmPages } (career-journal). confirmPages is the walk's,
+    // so a full read judges two-block the way a walk would stop; without one, 1 (the earliest a walk can stop).
+    const storedPlan = Array.isArray(ctx?.workdayIncremental?.streams) ? ctx.workdayIncremental.streams
+      : Array.isArray(ctx?.workdayStoredPlan?.streams) ? ctx.workdayStoredPlan.streams : null;
+    const orderConfirmPages = [ctx?.workdayIncremental?.confirmPages, ctx?.workdayStoredPlan?.confirmPages]
+      .find((v) => Number.isInteger(v) && v >= 1) ?? 1;
+    // No-search-text streams whose order this read checked to their end; a stored two-block mark is dropped only when
+    // the stored plan lists such streams and every one is among them.
+    const orderChecked = new Set();
     // Set when a nightly walk passed its limit and the list fell back to its full plan (WORKDAY_WALK_TOO_LONG_MARK).
     let walkTooLong = false;
     // The US filter discovery marks of this read (WORKDAY_US_FACET_MARK_PREFIX ...), added to a clean read's plan.
@@ -1412,7 +1444,7 @@ export default {
       // FETCH_ERROR must NOT produce the "raise max_pages" advice: that knob
       // does nothing for a tenant that died on a rate limit rather than hit the cap.
       let stopReason = STOP_REASON.COMPLETE;
-      const order = searchText ? null : createOrderWatch();
+      const order = searchText ? null : createOrderWatch(orderConfirmPages);
       order?.page(jobs);
       if (pageIsPastWindow(jobs, sinceMs)) stopReason = STOP_REASON.EARLY_STOP;
       // Only a query without search text can stop: Workday sorts the whole board and a facet slice newest
@@ -1450,9 +1482,11 @@ export default {
       // Raw row count of the last page read (before parsing drops rows): a
       // short page is the board's natural end, so it can never be a cap stop.
       let lastRawCount = firstPostings.length;
+      // Set when the shared page budget ended pagination: the stopReason stays 'complete' but pages went unread.
+      let budgetStop = false;
       if (stopReason === STOP_REASON.COMPLETE) {
         for (; page < pagesToFetch; page++) {
-          if (pagesSpent >= pageBudget) { budgetExhausted = true; break; }
+          if (pagesSpent >= pageBudget) { budgetExhausted = true; budgetStop = true; break; }
           await sleep(INTER_PAGE_DELAY_MS, ctx);
           pagesSpent++;
           let json;
@@ -1485,6 +1519,9 @@ export default {
       }
 
       if (order?.twoBlock) twoBlock = true;
+      // Order checked to the stream's end: not a probe (ctx.maxPages), not cut by the page budget, and not a clamped
+      // query (its pages end at the offset ceiling, short of the list's end).
+      if (order && ctxCap === Infinity && stopReason === STOP_REASON.COMPLETE && !budgetStop && !clamped) orderChecked.add(streamKey);
       if (stopReason === STOP_REASON.KNOWN_STOP) knownStops++;
       return { jobs, total, facets, stopReason, clamped };
     };
@@ -1668,7 +1705,7 @@ export default {
       let walked = 0;
       // A walk that reads more than walkLimit rows of its stream before it ends is too long, even mid-page.
       const tooLong = () => { walkTooLong = true; return null; };
-      const order = createOrderWatch();
+      const order = createOrderWatch(confirm);
       for (let page = 0; ; page++) {
         if (page >= maxPages || walked >= walkLimit) return tooLong();
         let json;
@@ -2340,6 +2377,13 @@ export default {
     // A read with any early-stopped query is early_stopped, never complete: a caller's last full read moves only on
     // a read that reached the end of every query.
     if (jobs?.collection?.status === 'complete' && knownStops > 0) markCollection(jobs, 'early_stopped');
+    // A received mark is dropped only when the stored plan lists no-search-text streams and this read checked the
+    // order of every one of them to its end; any other read (a keyword-only plan checks none) carries it forward, so
+    // the list does not go back to walking.
+    if (!twoBlock && storedPlan?.includes(WORKDAY_TWO_BLOCK_MARK)) {
+      const planned = storedPlan.filter(isNoSearchTextStream);
+      if (planned.length === 0 || planned.some((key) => !orderChecked.has(key))) twoBlock = true;
+    }
     if (twoBlock) streamsRead.add(WORKDAY_TWO_BLOCK_MARK);
     if (walkTooLong) streamsRead.add(WORKDAY_WALK_TOO_LONG_MARK);
     for (const usMark of usMarks) streamsRead.add(usMark);
