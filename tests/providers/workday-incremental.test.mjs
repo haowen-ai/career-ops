@@ -147,3 +147,29 @@ test('a board read without keywords walks the whole board the same way', async (
   assert.equal(jobs.collection.status, 'early_stopped');
   assert.deepEqual(jobs.readPlan, { streams: [workdayStreamKey('', {})] });
 });
+
+test('a clamped list (Workday reports total 2000 for a bigger one) never ends the walk as complete: the full plan runs', async () => {
+  const rows = Array.from({ length: 2100 }, (_, i) => usRow(0, i % 100 === 0 ? { intern: true, title: 'Ops Intern' } : {}));
+  const { ctx, calls } = makeBoard(rows);
+  const clamped = { ...ctx, fetchJson: async (url, opts) => { const r = await ctx.fetchJson(url, opts); if (r?.total > 2000) r.total = 2000; return r; } };
+  const jobs = await workday.fetch({ ...ENTRY, max_pages: 200 }, incr(clamped));
+  assert.ok(searchesOrFacets(calls).length > 0, 'student plan ran');
+  assert.notEqual(jobs.keywordSearch?.mode, 'incremental');
+});
+
+test('a dated block after the undated rows marks the read plan (order:two-block), on a full read and on a walk', async () => {
+  // Codex review 2026-12-04: two old pages before the 30+ block would end a walk before the second block.
+  const rows = [...Array.from({ length: 40 }, () => usRow(10, { intern: true })), ...Array.from({ length: 25 }, () => usRow(null, { intern: true })),
+    usRow(0, { intern: true, title: 'Fresh Intern' }), ...Array.from({ length: 60 }, () => usRow(15))];
+  const { ctx } = makeBoard(rows);
+  const full = await workday.fetch(ENTRY, ctx);
+  assert.ok(full.readPlan.streams.includes(mod.WORKDAY_TWO_BLOCK_MARK), 'full read marks the list');
+  assert.ok(full.some((j) => j.title === 'Fresh Intern'));
+  const { ctx: c2 } = makeBoard([...Array.from({ length: 30 }, () => usRow(0)), ...Array.from({ length: 5 }, () => usRow(null)), usRow(0),
+    ...Array.from({ length: 80 }, () => usRow(9))]);
+  const walked = await workday.fetch(ENTRY, incr(c2));
+  assert.equal(walked.keywordSearch.mode, 'incremental');
+  assert.ok(walked.readPlan.streams.includes(mod.WORKDAY_TWO_BLOCK_MARK), 'a walk that sees it marks the list too');
+  const { ctx: c3 } = makeBoard([...Array.from({ length: 30 }, () => usRow(3)), ...Array.from({ length: 30 }, () => usRow(null))]);
+  assert.ok(!(await workday.fetch(ENTRY, c3)).readPlan.streams.includes(mod.WORKDAY_TWO_BLOCK_MARK), 'an ordinary list is not marked');
+});

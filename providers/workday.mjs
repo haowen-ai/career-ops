@@ -312,6 +312,29 @@ export function workdayStreamKey(searchText, appliedFacets = {}, tag = '') {
 const EARLY_STOP_CONFIRM_PAGES = 2;
 
 /**
+ * The read-plan mark of a list whose no-search-text order has a dated block after its undated ("Posted 30+ Days
+ * Ago") rows: BeOne Medicines, Solventum, 3M, POOLCORP, Haemonetics and PBF Energy list dated rows, then the 30+
+ * rows, then a second newest-first block from Today (career-journal replay 2026-12-04). A nightly walk that stops in
+ * the first block would never reach the second, so career-journal reads a list with this mark in full.
+ */
+export const WORKDAY_TWO_BLOCK_MARK = 'order:two-block';
+/** Tracks one no-search-text stream in list order; `twoBlock` turns true at a dated row after an undated one. */
+function createOrderWatch() {
+  let undatedSeen = false;
+  const watch = {
+    twoBlock: false,
+    /** @param {Array<{postedAt?: number}>} jobs */
+    page(jobs) {
+      for (const job of jobs) {
+        if (typeof job?.postedAt !== 'number') undatedSeen = true;
+        else if (undatedSeen) watch.twoBlock = true;
+      }
+    },
+  };
+  return watch;
+}
+
+/**
  * Early stop for one Workday query that has no search text (the whole board or a facet slice), for an incremental
  * caller: ctx.earlyStopBeforeMs (its last complete read minus a margin), ctx.isKnownListing, and ctx.earlyStopStreams,
  * the streams of the read that set that bound and the known ids (career-journal field finding 2026-12-04). A stream
@@ -1255,6 +1278,8 @@ export default {
     // Queries that ended on an early stop anywhere in this read: a facet-split slice or the unlocated pass can stop
     // while the root query and the main read report complete (Codex review 2026-12-04).
     let knownStops = 0;
+    // Set when any no-search-text stream read here shows a dated block after undated rows (WORKDAY_TWO_BLOCK_MARK).
+    let twoBlock = false;
     const jobs = await (async () => {
     const ep = resolveEndpoint(entry);
     if (!ep) throw new Error(`workday: cannot derive CXS endpoint for ${entry.name}`);
@@ -1349,6 +1374,8 @@ export default {
       // FETCH_ERROR must NOT produce the "raise max_pages" advice: that knob
       // does nothing for a tenant that died on a rate limit rather than hit the cap.
       let stopReason = STOP_REASON.COMPLETE;
+      const order = searchText ? null : createOrderWatch();
+      order?.page(jobs);
       if (pageIsPastWindow(jobs, sinceMs)) stopReason = STOP_REASON.EARLY_STOP;
       // Only a query without search text can stop: Workday sorts the whole board and a facet slice newest
       // first, but a keyword query by relevance, where a stretch that happens to look ordered proves nothing
@@ -1405,6 +1432,7 @@ export default {
           }
           const pageJobs = parseWorkdayResponse(json, entry, listedAt);
           jobs.push(...pageJobs);
+          order?.page(pageJobs);
           lastRawCount = Array.isArray(json?.jobPostings) ? json.jobPostings.length : 0;
           if (total === null && lastRawCount < PAGE_SIZE) break; // short page → last page reached
           if (pageIsPastWindow(pageJobs, sinceMs)) { stopReason = STOP_REASON.EARLY_STOP; break; }
@@ -1418,6 +1446,7 @@ export default {
         }
       }
 
+      if (order?.twoBlock) twoBlock = true;
       if (stopReason === STOP_REASON.KNOWN_STOP) knownStops++;
       return { jobs, total, facets, stopReason, clamped };
     };
@@ -1597,6 +1626,7 @@ export default {
       const rows = [];
       let total = null;
       let run = 0;
+      const order = createOrderWatch();
       for (let page = 0; ; page++) {
         if (page >= maxPages || page * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) return null;
         let json;
@@ -1612,9 +1642,16 @@ export default {
         }
         if (page === 0 && typeof json?.total === 'number' && json.total > 0) total = json.total;
         const pageJobs = parseWorkdayResponse(json, entry, listedAt);
+        order.page(pageJobs);
+        if (order.twoBlock) twoBlock = true;
         for (const job of pageJobs) if (keep(job)) rows.push(job);
         const raw = Array.isArray(json?.jobPostings) ? json.jobPostings.length : 0;
-        if (raw < PAGE_SIZE || (total !== null && (page + 1) * PAGE_SIZE >= total)) return { rows, pages: page + 1 };
+        if (raw < PAGE_SIZE || (total !== null && (page + 1) * PAGE_SIZE >= total)) {
+          // A list that ends at the offset ceiling may be clamped (Workday reports total 2000 for a bigger list):
+          // the walk did not reach its end, so the full plan (with its facet split) reads it.
+          if ((page + 1) * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) return null;
+          return { rows, pages: page + 1 };
+        }
         const old = pageJobs.length > 0 && pageJobs.every((job) => typeof job?.postedAt === 'number' && job.postedAt < before);
         run = old ? run + 1 : 0;
         if (run >= confirm) return { rows, pages: page + 1 };
@@ -2194,6 +2231,7 @@ export default {
     // A read with any early-stopped query is early_stopped, never complete: a caller's last full read moves only on
     // a read that reached the end of every query.
     if (jobs?.collection?.status === 'complete' && knownStops > 0) markCollection(jobs, 'early_stopped');
+    if (twoBlock) streamsRead.add(WORKDAY_TWO_BLOCK_MARK);
     if (jobs?.collection) Object.defineProperty(jobs, 'readPlan', { value: { streams: [...streamsRead].sort() }, enumerable: false, configurable: true, writable: true });
     return jobs;
   },
