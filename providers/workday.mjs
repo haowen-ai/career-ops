@@ -1674,6 +1674,10 @@ export default {
       return out;
     };
     const incremental = ctxCap === Infinity && Number.isFinite(Number(ctx?.workdayIncremental?.beforeMs)) ? ctx.workdayIncremental : null;
+    // Lists at or over this size keep their full plan (ctx.workdayIncremental.maxPostings, capped at the offset
+    // ceiling): a big list adds so many postings a night that its walk costs more than its student facet and terms.
+    const walkLimit = Number.isInteger(incremental?.maxPostings) && incremental.maxPostings > 0
+      ? Math.min(incremental.maxPostings, WORKDAY_OFFSET_CEILING) : WORKDAY_OFFSET_CEILING;
 
     const keywords = ctxCap === Infinity ? resolveKeywords(entry) : [];
     if (keywords.length > 0) {
@@ -1722,7 +1726,7 @@ export default {
       // the whole board when the board has any. The student facet and keyword passes run only on full-read nights.
       // A list at or over the offset ceiling (O'Reilly, Dollar Tree, CVS, ...: hundreds of new postings a day) could
       // not finish a walk under it; it keeps its full plan instead of walking up to the ceiling first.
-      if (incremental && Number.isInteger(boardTotal) && boardTotal >= WORKDAY_OFFSET_CEILING) {
+      if (incremental && Number.isInteger(boardTotal) && boardTotal >= walkLimit) {
         console.error(`ℹ️  workday: ${entry.name} has ${boardTotal} postings, over the walk limit; reading the full plan`);
       } else if (incremental) {
         const main = await walkNewest(baseFacets, us ? undefined : firstPage);
@@ -1944,7 +1948,7 @@ export default {
     if (incremental) {
       const page0 = await runRoot(() => fetchJsonWithRetry(ctx, ep.api, { ...postOpts, body: makeBody(0, {}) }, RETRY_POLICY));
       const size = Math.max(typeof page0?.total === 'number' ? page0.total : 0, trueTotalFromFacets(Array.isArray(page0?.facets) ? page0.facets : []) ?? 0);
-      const main = size >= WORKDAY_OFFSET_CEILING ? null : await walkNewest({}, page0);
+      const main = size >= walkLimit ? null : await walkNewest({}, page0);
       if (main) return finishIncremental([main], [workdayStreamKey('', {})]);
       return finishFull(await crawl('', page0));
     }

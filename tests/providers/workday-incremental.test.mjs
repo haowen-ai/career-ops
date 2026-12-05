@@ -183,3 +183,14 @@ test('a list of 2000+ postings keeps its full plan without walking first', async
   assert.ok(searchesOrFacets(calls).length > 0);
   assert.notEqual(jobs.keywordSearch?.mode, 'incremental');
 });
+
+test('ctx.workdayIncremental.maxPostings: a list at or over it keeps its full plan', async () => {
+  const rows = [...Array.from({ length: 30 }, () => usRow(0)), ...Array.from({ length: 600 }, () => usRow(9, { intern: true }))];
+  const small = makeBoard(rows);
+  const walked = await workday.fetch(ENTRY, { ...incr(small.ctx), workdayIncremental: { ...incr(small.ctx).workdayIncremental, maxPostings: 1000 } });
+  assert.equal(walked.keywordSearch.mode, 'incremental');
+  const big = makeBoard(rows);
+  const full = await workday.fetch(ENTRY, { ...incr(big.ctx), workdayIncremental: { ...incr(big.ctx).workdayIncremental, maxPostings: 500 } });
+  assert.notEqual(full.keywordSearch?.mode, 'incremental');
+  assert.ok(searchesOrFacets(big.calls).length > 0);
+});
