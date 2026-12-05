@@ -1633,9 +1633,12 @@ export default {
       const rows = [];
       let total = null;
       let run = 0;
+      let walked = 0;
+      // A walk that reads more than walkLimit rows of its stream before it ends is too long, even mid-page.
+      const tooLong = () => { walkTooLong = true; return null; };
       const order = createOrderWatch();
       for (let page = 0; ; page++) {
-        if (page >= maxPages || page * PAGE_SIZE >= walkLimit) { walkTooLong = true; return null; }
+        if (page >= maxPages || walked >= walkLimit) return tooLong();
         let json;
         if (page === 0 && prefetched !== undefined) json = prefetched;
         else {
@@ -1653,15 +1656,16 @@ export default {
         if (order.twoBlock) twoBlock = true;
         for (const job of pageJobs) if (keep(job)) rows.push(job);
         const raw = Array.isArray(json?.jobPostings) ? json.jobPostings.length : 0;
+        walked += raw;
         if (raw < PAGE_SIZE || (total !== null && (page + 1) * PAGE_SIZE >= total)) {
           // A list that ends at the offset ceiling may be clamped (Workday reports total 2000 for a bigger list):
           // the walk did not reach its end, so the full plan (with its facet split) reads it.
-          if ((page + 1) * PAGE_SIZE >= WORKDAY_OFFSET_CEILING) { walkTooLong = true; return null; }
+          if ((page + 1) * PAGE_SIZE >= WORKDAY_OFFSET_CEILING || walked > walkLimit) return tooLong();
           return { rows, pages: page + 1 };
         }
         const old = pageJobs.length > 0 && pageJobs.every((job) => typeof job?.postedAt === 'number' && job.postedAt < before);
         run = old ? run + 1 : 0;
-        if (run >= confirm) return { rows, pages: page + 1 };
+        if (run >= confirm) return walked > walkLimit ? tooLong() : { rows, pages: page + 1 };
       }
     };
     /** Rows of several walks, deduped, enriched and marked as an incremental (early_stopped) read of `streams`. */

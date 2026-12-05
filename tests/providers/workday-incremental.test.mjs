@@ -208,3 +208,18 @@ test('ctx.workdayIncremental.maxPostings caps the walk: a walk that passes it re
   const weekly = makeBoard(rows);
   assert.ok(!(await workday.fetch(ENTRY, weekly.ctx)).readPlan.streams.includes('order:walk-too-long'));
 });
+
+test('maxPostings counts rows, not pages: a walk that ends past it mid-page is marked too long (Codex review 2026-12-05)', async () => {
+  const rows = [...Array.from({ length: 5 }, () => usRow(0)), ...Array.from({ length: 200 }, () => usRow(9, { intern: true })),
+    { age: 30, us: false, located: true }];
+  const { ctx, calls } = makeBoard(rows);
+  const b = incr(ctx, 2, 1);
+  const jobs = await workday.fetch(ENTRY, { ...b, workdayIncremental: { ...b.workdayIncremental, maxPostings: 21 } });
+  assert.notEqual(jobs.keywordSearch?.mode, 'incremental');
+  assert.ok(jobs.readPlan.streams.includes(mod.WORKDAY_WALK_TOO_LONG_MARK));
+  assert.ok(searchesOrFacets(calls).length > 0);
+  const ok = makeBoard(rows);
+  const o = incr(ok.ctx, 2, 1);
+  const walked = await workday.fetch(ENTRY, { ...o, workdayIncremental: { ...o.workdayIncremental, maxPostings: 40 } });
+  assert.equal(walked.keywordSearch.mode, 'incremental', 'two pages = 40 rows fit a limit of 40');
+});
