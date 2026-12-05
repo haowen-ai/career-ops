@@ -295,14 +295,17 @@ function usFacetEnabled(entry) {
  * The identity of one Workday query stream: its search text and its applied facets (parameter and value ids, sorted).
  * Two reads of the same stream ask the board for the same list. The streams a read used are its read plan
  * (jobs.readPlan.streams): the whole board, a facet slice, a facet plus a term, the US slice, the unlocated pass.
+ * `tag` marks a stream whose rows are kept only in part: the unlocated pass keeps only rows that list no location, so
+ * its known ids never cover the same query read for every row.
  * @param {string} searchText
  * @param {Record<string, string[]>} [appliedFacets]
+ * @param {string} [tag]
  */
-export function workdayStreamKey(searchText, appliedFacets = {}) {
+export function workdayStreamKey(searchText, appliedFacets = {}, tag = '') {
   const facets = Object.entries(appliedFacets ?? {})
     .map(([name, values]) => [name, [...(Array.isArray(values) ? values : [values])].map(String).sort()])
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return JSON.stringify([String(searchText ?? ''), facets]);
+  return JSON.stringify(tag ? [String(searchText ?? ''), facets, tag] : [String(searchText ?? ''), facets]);
 }
 
 /** Pages in a row that must each prove themselves old and known before a walk stops (ctx.earlyStopConfirmPages). */
@@ -1420,11 +1423,11 @@ export default {
      * the facet split. `searchText` '' is the whole board; a keyword term runs
      * the identical path, so a clamped keyword result is split the same way.
      */
-    const crawl = async (searchText, prefetched, baseFacets = {}) => {
+    const crawl = async (searchText, prefetched, baseFacets = {}, streamTag = '') => {
       pagesSpent = 0;
       budgetExhausted = false;
       // A facet-split slice is part of this stream: its rows are a subset of the stream's list.
-      const streamKey = workdayStreamKey(searchText, baseFacets);
+      const streamKey = workdayStreamKey(searchText, baseFacets, streamTag);
       streamsRead.add(streamKey);
       const root = await runRoot(() => runQuery(baseFacets, searchText, prefetched, streamKey));
       const label = searchText ? `${entry.name} [searchText=${JSON.stringify(searchText)}]` : entry.name;
@@ -1664,12 +1667,12 @@ export default {
         if (!us) return jobs;
         let failed = probeFailed;
         if (unlocatedOnBoard > 0) {
-          const plain = items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined, bounded: true }));
+          const plain = items.map((item) => ({ ...item, key: `unlocated:${item.key}`, applied: withoutCountry(item.applied), prefetched: undefined, bounded: true, streamTag: 'unlocated' }));
           // The unfiltered queries can be broad ("intern" matches "internal" worldwide); the unfiltered board, whose
           // page 0 is in hand, holds every unlocated posting they would find.
           const pre = await prefetchOrWhole(plain, wholeReadPages(wholeBoardTotal, true));
           const res = pre.whole
-            ? await runQueries([{ key: 'unlocated:board', searchText: '', applied: {}, prefetched: firstPage }])
+            ? await runQueries([{ key: 'unlocated:board', searchText: '', applied: {}, prefetched: firstPage, streamTag: 'unlocated' }])
             : await runQueries(plain.filter((item) => !pre.skipped.includes(item.key)).map((item) => ({ ...item, prefetched: pre.prefetched.get(item.key) })));
           if (pre.skipped.length > 0) {
             usFacet.skippedBroad = pre.skipped.map((key) => key.replace(/^unlocated:/, ''));
@@ -1836,7 +1839,7 @@ export default {
         await sleep(INTER_PAGE_DELAY_MS, ctx);
         let res;
         try {
-          res = await crawl(item.searchText, item.prefetched, item.applied);
+          res = await crawl(item.searchText, item.prefetched, item.applied, item.streamTag);
         } catch (err) {
           const attempts = err.attempts ?? RETRY_POLICY.retries + 1;
           console.error(`⚠️  workday: ${entry.name} ${what} failed on its first page after ${attempts} attempts: ${err.message}`);

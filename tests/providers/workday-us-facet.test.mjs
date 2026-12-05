@@ -296,6 +296,14 @@ test('board with unlocated postings: the student query runs once more unfiltered
   ]);
   assert.deepEqual(jobs.map((j) => j.title), ['usint job 0', 'usint job 1', 'usint job 2', 'allint job 2', 'allint job 21', 'allkw job 0']);
   assert.deepEqual(jobs.usFacet, { name: SF_PARAM, value: 'United States of America', count: 576, unlocatedOnBoard: 6, unlocatedFound: 3 });
+  // The read plan names the unlocated pass apart: it keeps only rows with no location, so its known ids never stand
+  // for the same query read in full (a later read of that query must not stop on them).
+  const { workdayStreamKey } = mod;
+  assert.deepEqual(jobs.readPlan.streams, [
+    workdayStreamKey('', { [SF_PARAM]: [US_ID], workerSubType: ['int1'] }), workdayStreamKey('', { workerSubType: ['int1'] }, 'unlocated'),
+    workdayStreamKey('intern', { [SF_PARAM]: [US_ID] }), workdayStreamKey('intern', {}, 'unlocated'),
+  ].sort());
+  assert.notEqual(workdayStreamKey('', { workerSubType: ['int1'] }, 'unlocated'), workdayStreamKey('', { workerSubType: ['int1'] }));
   const after = workdayRequestStats();
   assert.equal(after.unlocatedBoards - before.unlocatedBoards, 1);
   assert.equal(after.unlocatedFound - before.unlocatedFound, 3);
